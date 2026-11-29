@@ -1,4 +1,5 @@
 import os
+import re
 import sys
 import time
 from pathlib import Path
@@ -55,6 +56,26 @@ class WhisperTranscriber:
         "out of memory",
         "gpu is lost",
     )
+
+    _HALLUCINATION_SUBSTRINGS = (
+        "dimatorzok",
+        "amara.org",
+        "subtitles by",
+        "captions by",
+        "transcribed by",
+        "продолжение следует",
+        "субтитры сделал",
+        "синема",
+        "시청해 주셔서 감사합니다",
+        "구독과 좋아요",
+    )
+
+    _HALLUCINATION_EXACT = {
+        "to be continued",
+        "thank you for watching",
+        "thanks for watching",
+        "subscribe",
+    }
 
     def __init__(
         self,
@@ -130,6 +151,38 @@ class WhisperTranscriber:
                     raise
         return WhisperTranscriber._model_instance
 
+    @classmethod
+    def _is_hallucinated_segment(cls, seg, repeat_count: int) -> tuple[bool, str]:
+        """
+        Detects Whisper non-speech hallucinations (punctuation-only loops, credits boilerplate,
+        high no_speech_prob ghosts, and 3+ consecutive identical segment repeats).
+        Returns (should_drop, normalized_text).
+        """
+        txt = (getattr(seg, "text", "") or "").strip()
+        # 1. Punctuation/whitespace-only segments (e.g. ".", "...", "-")
+        if not txt or not re.search(r"[0-9A-Za-z\u3040-\u30ff\u4e00-\u9fff\uac00-\ud7a3]", txt):
+            return True, ""
+
+        norm = re.sub(r"[\s.,!?…\"'~:;()\[\]-]+", " ", txt.lower()).strip()
+
+        # 2. High no-speech probability with weak acoustic log-probability
+        ns = float(getattr(seg, "no_speech_prob", 0.0) or 0.0)
+        lp = float(getattr(seg, "avg_logprob", 0.0) or 0.0)
+        if ns >= 0.80 and lp < -0.50:
+            return True, norm
+
+        # 3. Known subtitle-credits / intro-outro hallucination boilerplate
+        if any(sub in norm for sub in cls._HALLUCINATION_SUBSTRINGS):
+            return True, norm
+        if norm in cls._HALLUCINATION_EXACT and (ns >= 0.15 or float(getattr(seg, "start", 0.0)) < 60.0):
+            return True, norm
+
+        # 4. Suppress runaway identical loops (3rd+ consecutive occurrence)
+        if repeat_count >= 2:
+            return True, norm
+
+        return False, norm
+
     def _run_transcribe_once(
         self,
         model: WhisperModel,
@@ -141,24 +194,28 @@ class WhisperTranscriber:
         """Executes language detection + segment decoding + progress collection."""
         target_language = language
         if not target_language:
-            try:
-                detected_code, _, _ = model.detect_language(
-                    audio_array,
-                    vad_filter=actual_vad,
-                    language_detection_segments=1,
-                )
-                target_language = detected_code
-            except Exception as e:
-                if self.device != "cpu" and self._is_cuda_runtime_error(e):
-                    raise
-                target_language = None
+            # Always prefer VAD-filtered speech chunks for language detection so intro music/noise
+            # cannot misclassify the language (e.g. English opening theme misdetected as Russian).
+            for lang_vad in (True, False):
+                try:
+                    detected_code, lang_prob_det, _ = model.detect_language(
+                        audio_array,
+                        vad_filter=lang_vad,
+                        language_detection_segments=3,
+                    )
+                    if detected_code and (lang_prob_det >= 0.45 or not lang_vad):
+                        target_language = detected_code
+                        break
+                except Exception as e:
+                    if self.device != "cpu" and self._is_cuda_runtime_error(e):
+                        raise
+                    continue
 
         initial_prompt = self.PUNCTUATION_PROMPTS.get(target_language) if target_language else None
 
         # Run transcription with word-level timestamps & punctuation prompt.
-        # When vad_filter=False (recommended), Whisper's internal hallucination_silence_threshold and no_speech_threshold
-        # prevent repetition loops while preserving bandpass telephone speech, whispers, and BGM dialogues.
-        # When vad_filter=True, sensitive threshold=0.35 is used.
+        # condition_on_previous_text=False prevents 30s-window hallucination cascades across music/silence
+        # while hallucination_silence_threshold and _is_hallucinated_segment suppress isolated artifacts.
         vad_params = dict(threshold=0.35, min_silence_duration_ms=350, speech_pad_ms=250) if actual_vad else None
         temp_fallback = (0.0, 0.2, 0.4) if self.beam_size <= 3 else (0.0, 0.2, 0.4, 0.6, 0.8, 1.0)
 
@@ -167,7 +224,7 @@ class WhisperTranscriber:
             language=target_language,
             beam_size=self.beam_size,
             temperature=temp_fallback,
-            condition_on_previous_text=True,
+            condition_on_previous_text=False,
             initial_prompt=initial_prompt,
             vad_filter=actual_vad,
             vad_parameters=vad_params,
@@ -187,11 +244,21 @@ class WhisperTranscriber:
                 f"감지된 언어: [{detected_lang.upper()}] (신뢰도: {lang_prob*100:.1f}%), 총 재생시간: {duration:.1f}초"
             )
 
-        # Collect raw segments for generator iteration and progress reporting
+        # Collect raw segments for generator iteration, filtering hallucinations and progress reporting
         raw_segments = []
         last_reported_time = time.time()
+        prev_norm = ""
+        repeat_count = 0
         for idx, seg in enumerate(segments, start=1):
-            raw_segments.append(seg)
+            txt_raw = (getattr(seg, "text", "") or "").strip()
+            norm_probe = re.sub(r"[\s.,!?…\"'~:;()\[\]-]+", " ", txt_raw.lower()).strip()
+            cur_repeat = (repeat_count + 1) if (norm_probe and norm_probe == prev_norm) else 0
+            should_drop, norm = self._is_hallucinated_segment(seg, cur_repeat)
+            if norm:
+                repeat_count = cur_repeat if norm == prev_norm else 0
+                prev_norm = norm
+            if not should_drop:
+                raw_segments.append(seg)
             if progress_callback and (time.time() - last_reported_time > 0.5 or idx == 1):
                 last_reported_time = time.time()
                 progress_callback(
