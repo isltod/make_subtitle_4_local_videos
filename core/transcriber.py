@@ -3,6 +3,7 @@ import re
 import sys
 import time
 from pathlib import Path
+from types import SimpleNamespace
 from typing import List, Optional, Callable
 
 # Add torch/lib to Windows DLL search path for CUDA GPU acceleration in ctranslate2
@@ -26,6 +27,7 @@ from config import (
     get_hardware_config,
 )
 from core.subtitle_parser import SubtitleItem, SubtitleParser
+from core.text_cleanup import collapse_repetitions
 
 
 class WhisperTranscriber:
@@ -183,6 +185,30 @@ class WhisperTranscriber:
 
         return False, norm
 
+    @staticmethod
+    def seg_to_dict(seg, offset: float = 0.0) -> dict:
+        """Serializes a faster-whisper segment (shifted by offset seconds) for checkpoints."""
+        words = getattr(seg, "words", None) or []
+        return {
+            "start": round(float(seg.start) + offset, 3),
+            "end": round(float(seg.end) + offset, 3),
+            "text": getattr(seg, "text", "") or "",
+            "words": [
+                [round(float(w.start) + offset, 3), round(float(w.end) + offset, 3), w.word]
+                for w in words
+            ],
+        }
+
+    @staticmethod
+    def dict_to_seg(d: dict) -> SimpleNamespace:
+        """Rebuilds a segment-like object usable by _segment_words_to_subtitles."""
+        return SimpleNamespace(
+            start=d["start"],
+            end=d["end"],
+            text=d["text"],
+            words=[SimpleNamespace(start=s, end=e, word=w) for s, e, w in d.get("words", [])],
+        )
+
     def _run_transcribe_once(
         self,
         model: WhisperModel,
@@ -190,8 +216,19 @@ class WhisperTranscriber:
         language: Optional[str],
         actual_vad: bool,
         progress_callback: Optional[Callable[[int, float, float, str], None]],
-    ) -> tuple[list, str]:
-        """Executes language detection + segment decoding + progress collection."""
+        sink: Callable[[dict, str], None],
+        offset_sec: float = 0.0,
+    ) -> Optional[str]:
+        """
+        Executes language detection + segment decoding from offset_sec to the end of the audio.
+        Every kept segment is passed to sink(segment_dict_with_absolute_times, language).
+        Returns the language used.
+        """
+        total_duration = len(audio_array) / 16000.0
+        audio = audio_array[int(offset_sec * 16000):] if offset_sec > 0 else audio_array
+        if len(audio) < 8000:  # less than 0.5s left: nothing to transcribe
+            return language
+
         target_language = language
         if not target_language:
             # Always prefer VAD-filtered speech chunks for language detection so intro music/noise
@@ -199,7 +236,7 @@ class WhisperTranscriber:
             for lang_vad in (True, False):
                 try:
                     detected_code, lang_prob_det, _ = model.detect_language(
-                        audio_array,
+                        audio,
                         vad_filter=lang_vad,
                         language_detection_segments=3,
                     )
@@ -220,7 +257,7 @@ class WhisperTranscriber:
         temp_fallback = (0.0, 0.2, 0.4) if self.beam_size <= 3 else (0.0, 0.2, 0.4, 0.6, 0.8, 1.0)
 
         segments, info = model.transcribe(
-            audio_array,
+            audio,
             language=target_language,
             beam_size=self.beam_size,
             temperature=temp_fallback,
@@ -234,18 +271,18 @@ class WhisperTranscriber:
 
         detected_lang = info.language
         lang_prob = info.language_probability
-        duration = info.duration
+        duration = total_duration
 
         if progress_callback:
+            resume_note = f", {offset_sec/60:.1f}분 지점부터 이어서 진행" if offset_sec > 0 else ""
             progress_callback(
                 0,
-                0.0,
+                offset_sec,
                 duration,
-                f"감지된 언어: [{detected_lang.upper()}] (신뢰도: {lang_prob*100:.1f}%), 총 재생시간: {duration:.1f}초"
+                f"감지된 언어: [{detected_lang.upper()}] (신뢰도: {lang_prob*100:.1f}%), 총 재생시간: {duration:.1f}초{resume_note}"
             )
 
-        # Collect raw segments for generator iteration, filtering hallucinations and progress reporting
-        raw_segments = []
+        # Stream segments to the sink, filtering hallucinations and reporting progress
         last_reported_time = time.time()
         prev_norm = ""
         repeat_count = 0
@@ -258,40 +295,58 @@ class WhisperTranscriber:
                 repeat_count = cur_repeat if norm == prev_norm else 0
                 prev_norm = norm
             if not should_drop:
-                raw_segments.append(seg)
+                sink(self.seg_to_dict(seg, offset_sec), detected_lang)
             if progress_callback and (time.time() - last_reported_time > 0.5 or idx == 1):
                 last_reported_time = time.time()
+                abs_end = seg.end + offset_sec
                 progress_callback(
                     idx,
-                    seg.end,
+                    abs_end,
                     duration,
-                    f"음성 인식(STT) 진행 중 ({self.device.upper()}): {seg.end/60:.1f}분 / {duration/60:.1f}분 ({idx}개 청크 처리됨)"
+                    f"음성 인식(STT) 진행 중 ({self.device.upper()}): {abs_end/60:.1f}분 / {duration/60:.1f}분 ({idx}개 청크 처리됨)"
                 )
 
-        return raw_segments, detected_lang
+        return detected_lang
 
-    def transcribe(
+    def transcribe_segments(
         self,
         audio_path: str | Path,
         language: Optional[str] = None,
         vad_filter: Optional[bool] = None,
         progress_callback: Optional[Callable[[int, float, float, str], None]] = None,
-    ) -> List[SubtitleItem]:
+        start_offset: float = 0.0,
+        on_segment: Optional[Callable[[dict, str], None]] = None,
+    ) -> tuple[list[dict], Optional[str]]:
         """
-        Transcribes audio file to a list of SubtitleItem objects with precise timestamps.
+        Transcribes audio from start_offset (seconds) to the end, streaming each kept segment
+        (as a dict with absolute times) to on_segment. Returns (segments, language).
+
         Automatically recovers from stale CUDA contexts (e.g. after Windows Sleep/Resume)
-        or incompatible GPU kernels by reloading CUDA or falling back to CPU (int8).
+        or incompatible GPU kernels by reloading CUDA or falling back to CPU (int8),
+        resuming right after the last finished segment instead of starting over.
         """
         audio_file = str(Path(audio_path).resolve())
         audio_array = decode_audio(audio_file, sampling_rate=16000)
         actual_vad = self.vad_filter if vad_filter is None else vad_filter
 
+        collected: list[dict] = []
+        state = {"lang": language}
+
+        def sink(seg_dict: dict, lang: str):
+            state["lang"] = state["lang"] or lang
+            collected.append(seg_dict)
+            if on_segment:
+                on_segment(seg_dict, lang)
+
+        def resume_point() -> float:
+            return collected[-1]["end"] if collected else start_offset
+
         had_cached_model = WhisperTranscriber._model_instance is not None
         model = self._get_model()
 
         try:
-            raw_segments, detected_lang = self._run_transcribe_once(
-                model, audio_array, language, actual_vad, progress_callback
+            self._run_transcribe_once(
+                model, audio_array, state["lang"], actual_vad, progress_callback, sink, start_offset
             )
         except Exception as e:
             if self.device == "cpu" or not self._is_cuda_runtime_error(e):
@@ -311,10 +366,10 @@ class WhisperTranscriber:
                     self.device_index = new_idx
                     try:
                         if progress_callback:
-                            progress_callback(0, 0.0, 1.0, "🔄 절전 모드 복귀 감지: GPU 컨텍스트 재연결 시도 중...")
+                            progress_callback(0, resume_point(), 1.0, "🔄 절전 모드 복귀 감지: GPU 컨텍스트 재연결 시도 중...")
                         model = self._get_model()
-                        raw_segments, detected_lang = self._run_transcribe_once(
-                            model, audio_array, language, actual_vad, progress_callback
+                        self._run_transcribe_once(
+                            model, audio_array, state["lang"], actual_vad, progress_callback, sink, resume_point()
                         )
                         recovered = True
                     except Exception as retry_err:
@@ -323,27 +378,52 @@ class WhisperTranscriber:
 
             if not recovered:
                 if progress_callback:
-                    progress_callback(0, 0.0, 1.0, "⚠️ GPU 연산 불가 — 안전한 CPU 모드(INT8)로 자동 전환하여 진행합니다...")
+                    progress_callback(0, resume_point(), 1.0, "⚠️ GPU 연산 불가 — 안전한 CPU 모드(INT8)로 자동 전환하여 진행합니다...")
                 self.device = "cpu"
                 self.device_index = 0
                 self.compute_type = "int8"
                 model = self._get_model()
-                raw_segments, detected_lang = self._run_transcribe_once(
-                    model, audio_array, language, actual_vad, progress_callback
+                self._run_transcribe_once(
+                    model, audio_array, state["lang"], actual_vad, progress_callback, sink, resume_point()
                 )
 
-        # Intelligently split into natural sentence-level subtitle items
-        items = self._segment_words_to_subtitles(raw_segments, language=detected_lang)
+        return collected, state["lang"]
 
-        duration = len(audio_array) / 16000.0
+    def segments_to_items(
+        self,
+        seg_dicts: list[dict],
+        language: Optional[str],
+        start_index: int = 1,
+        min_start_ms: int = 0,
+    ) -> List[SubtitleItem]:
+        """
+        Splits serialized segments into natural subtitle items, numbered from start_index
+        and never starting before min_start_ms (the end of the previous block).
+        """
+        items = self._segment_words_to_subtitles(
+            [self.dict_to_seg(d) for d in seg_dicts], language=language
+        )
+        for offset, item in enumerate(items):
+            item.index = start_index + offset
+        if items and items[0].start_ms < min_start_ms:
+            items[0].start_ms = min_start_ms
+            items[0].end_ms = max(items[0].end_ms, min_start_ms + 200)
+        return items
+
+    def transcribe(
+        self,
+        audio_path: str | Path,
+        language: Optional[str] = None,
+        vad_filter: Optional[bool] = None,
+        progress_callback: Optional[Callable[[int, float, float, str], None]] = None,
+    ) -> List[SubtitleItem]:
+        """Transcribes a whole audio file to SubtitleItem objects with precise timestamps."""
+        seg_dicts, detected_lang = self.transcribe_segments(
+            audio_path, language=language, vad_filter=vad_filter, progress_callback=progress_callback
+        )
+        items = self.segments_to_items(seg_dicts, detected_lang)
         if progress_callback:
-            progress_callback(
-                len(items),
-                duration,
-                duration,
-                f"✅ 음성 인식 완료: 총 {len(items)}개 정밀 자막 구간 생성 완료"
-            )
-
+            progress_callback(len(items), 1.0, 1.0, f"✅ 음성 인식 완료: 총 {len(items)}개 정밀 자막 구간 생성 완료")
         return items
 
     def _segment_words_to_subtitles(
@@ -420,7 +500,8 @@ class WhisperTranscriber:
 
         def append_item(start_s: float, end_s: float, text: str):
             nonlocal idx
-            text = text.strip()
+            # Shorten runaway vocalization loops (e.g. "あああ…" x2000) before they reach translation.
+            text = collapse_repetitions(text.strip())
             if not text:
                 return
             start_ms = max(0, int(round(start_s * 1000)))

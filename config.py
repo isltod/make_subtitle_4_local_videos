@@ -69,6 +69,13 @@ WHISPER_BEAM_SIZE = int(os.getenv("WHISPER_BEAM_SIZE", "5"))
 # Whisper 내장 hallucination_silence_threshold(2.0s) 및 no_speech_threshold가 환각과 무음을 안전하게 제어합니다.
 WHISPER_VAD_FILTER = os.getenv("WHISPER_VAD_FILTER", "False").lower() in ("true", "1", "yes")
 
+# Long-video checkpointing: every N minutes of transcribed audio, that block is translated and
+# saved (partial .ko.srt + checkpoint). After a crash, re-running the same file resumes from there.
+CHECKPOINT_BLOCK_MINUTES = float(os.getenv("CHECKPOINT_BLOCK_MINUTES", "20"))
+# Optional GPU rest after each block (seconds). 0 = none (translation time already idles the GPU).
+CHECKPOINT_COOLDOWN_SEC = float(os.getenv("CHECKPOINT_COOLDOWN_SEC", "0"))
+CHECKPOINT_DIR = TEMP_DIR / "checkpoints"
+
 # ==========================================
 # 3. Gemini LLM Translation & Cleaning Settings
 # ==========================================
@@ -101,6 +108,8 @@ TRANSLATION_SYSTEM_PROMPT = """당신은 넷플릭스 및 OTT 전문 영상 자�
    - 앞뒤 자막의 문맥을 참고하여 자연스럽게 번역하되, 각 `id`에는 반드시 해당 `id`의 원문에 해당하는 번역만 담으십시오. 다음 번호의 대사를 미리 당겨오거나 앞 번호로 넘기지 마십시오.
 7. 고유명사 및 전문용어 일관성: 인명, 지명, 작품 내 설정 용어 등은 표준 한국어 표기법 또는 널리 쓰이는 표기법으로 일관되게 번역하십시오.
 8. 출력 형식: 반드시 입력과 동일한 `id`를 가진 JSON 배열 `[{"id": 번호, "text": "번역된 한국어 자막"}]` 형식으로만 출력하십시오.
+9. 감탄사·의성어·반복음 정리: 같은 소리나 말이 길게 반복되면 3~4회 이내로 줄여 표기하십시오 (예: `아아아아아아아…` ➔ `아아아…`).
+10. 외국 문자 잔존 금지: 히라가나·가타카나 등 원문 문자를 남기지 말고 모두 한국어로 표기하십시오 (예: `아ー` ➔ `아~`).
 """
 
 # ==========================================

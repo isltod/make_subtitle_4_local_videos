@@ -12,6 +12,7 @@ from config import (
     TRANSLATION_SYSTEM_PROMPT,
 )
 from core.subtitle_parser import SubtitleItem
+from core.text_cleanup import collapse_repetitions, contains_kana, finalize_korean_text
 
 
 class GeminiSubtitleCleaner:
@@ -100,9 +101,9 @@ class GeminiSubtitleCleaner:
             untranslated_in_chunk = 0
             for item in chunk:
                 if item.index in translated_dict and translated_dict[item.index].strip():
-                    item.translated_text = translated_dict[item.index].strip()
+                    item.translated_text = finalize_korean_text(translated_dict[item.index].strip())
                 else:
-                    item.translated_text = item.text
+                    item.translated_text = collapse_repetitions(item.text)
                     untranslated_in_chunk += 1
 
             if untranslated_in_chunk > 0:
@@ -119,10 +120,62 @@ class GeminiSubtitleCleaner:
                     f"자막 번역 완료 ({processed_count}/{total_items})",
                 )
 
+        residue = sum(contains_kana(item.translated_text or "") for item in items)
+        if residue:
+            if progress_callback:
+                progress_callback(total_items, total_items, f"일본어가 남은 {residue}개 항목 재번역 중...")
+            self.fix_kana_residue(items, custom_instructions=custom_instructions)
+
         if progress_callback:
             progress_callback(total_items, total_items, "✅ 모든 자막 번역 및 교정 완료!")
 
         return items
+
+    def fix_kana_residue(
+        self,
+        items: List[SubtitleItem],
+        custom_instructions: Optional[str] = None,
+        max_rounds: int = 2,
+        batch_size: int = 10,
+    ) -> int:
+        """
+        Re-translates items whose Korean output still contains Japanese kana.
+        Only accepts replies that are non-empty and kana-free. Returns the number still unresolved.
+        """
+        for round_no in range(1, max_rounds + 1):
+            targets = [it for it in items if contains_kana(it.translated_text or "")]
+            if not targets:
+                return 0
+            print(f"ℹ️ 일본어 잔여 항목 {len(targets)}개 재번역 ({round_no}/{max_rounds}차)...")
+            for start in range(0, len(targets), batch_size):
+                batch = targets[start : start + batch_size]
+                payload = [
+                    {
+                        "id": it.index,
+                        "text": collapse_repetitions(it.text.replace("\n", " ").strip()),
+                        "draft": (it.translated_text or "").replace("\n", " ").strip(),
+                    }
+                    for it in batch
+                ]
+                prompt = (
+                    "다음 항목들의 한국어 번역 초안(draft)에 일본어 문자(히라가나·가타카나)가 남아 있습니다. "
+                    "원문(text)과 초안을 참고하여 일본어 문자를 전혀 남기지 말고 자연스러운 한국어로만 다시 번역하십시오. "
+                    "감탄사·의성어도 한국어 표기로 바꾸십시오. id는 그대로 1:1로 유지하고 text에 최종 한국어만 출력하십시오:\n\n"
+                    + json.dumps(payload, ensure_ascii=False, indent=2)
+                )
+                if custom_instructions:
+                    prompt += f"\n\n[추가 요청사항]\n{custom_instructions}"
+                result = self._call_gemini_rest(prompt)
+                for it in batch:
+                    new_text = (result.get(it.index) or "").strip()
+                    if new_text and not contains_kana(new_text):
+                        it.translated_text = finalize_korean_text(new_text)
+                time.sleep(0.5)
+
+        remaining = sum(contains_kana(it.translated_text or "") for it in items)
+        if remaining:
+            print(f"⚠️ 재번역 후에도 일본어가 남은 항목 {remaining}개는 그대로 유지됩니다.")
+        return remaining
 
     def _translate_chunk_safe(
         self,
@@ -139,7 +192,7 @@ class GeminiSubtitleCleaner:
         expected_set = set(expected_ids)
 
         payload_items = [
-            {"id": item.index, "text": item.text.replace("\n", " ").strip()}
+            {"id": item.index, "text": collapse_repetitions(item.text.replace("\n", " ").strip())}
             for item in chunk
         ]
         user_prompt = (
@@ -190,7 +243,7 @@ class GeminiSubtitleCleaner:
                 break
             time.sleep(0.8)
             missing_payload = [
-                {"id": item.index, "text": item.text.replace("\n", " ").strip()}
+                {"id": item.index, "text": collapse_repetitions(item.text.replace("\n", " ").strip())}
                 for item in missing
             ]
             rec_prompt = (
