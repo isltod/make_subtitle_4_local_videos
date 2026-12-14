@@ -1,84 +1,69 @@
-# 🎬 로컬 동영상 AI 한국어 자막 생성기 (Local Video Subtitle Generator)
+# 로컬 동영상 AI 자막 생성기
 
-로컬 저장소의 동영상 파일 또는 기존 외국어/오탈자 자막을 **NVIDIA GPU (RTX 3090) Whisper 음성 인식**과 **Google Gemini Flash AI 번역/교정**을 통해 고품질의 자연스러운 한국어 자막(`.ko.srt`)으로 변환하는 올인원 도구입니다.
+내 컴퓨터에 있는 동영상의 음성을 인식하고 번역·교정해 한국어 자막(`.ko.srt`)을 만드는 도구입니다.
+외국어 자막이나 오탈자가 많은 자막이 이미 있으면 그 자막을 번역·교정합니다. 폴더 단위로 한 번에 처리할 수 있습니다.
 
----
+## 개발 이력
 
-## 🌟 주요 특징
+| 시기 | 내용 |
+|---|---|
+| 2026년 8월 | 개발 시작 |
+| 2026년 8월~11월 | 커밋 25개로 음성 인식 품질과 번역 정확도를 다듬음 |
+| 2026년 12월 | 지인에게 건네려다 설치 용량 문제를 만나 배포 구조를 설계함 (구현 전) |
 
-1. **하이브리드 AI 파이프라인**:
-   - **음성 인식 (STT)**: 로컬 RTX 3090 (24GB) GPU를 활용한 `faster-whisper large-v3` (초고속 및 Silero VAD 무음 필터링)
-   - **단어 단위 정밀 타임스탬프 (`word_timestamps`)**: 30초 통짜 블록 대신 자연스러운 문장 단위(마침표/물음표) 및 적정 길이(최대 5.5초)로 스마트 분할하여 문맥 파절/단어 중간 끊김 방지
-   - **번역 및 텍스트 교정**: `Google Gemini Flash (3.5 / 3.6 / 3.7)` 기반 문맥 의역 + 한국어 맞춤법/띄어쓰기 정제
-   - **다중 화자 대화 포맷팅**: 한 화면 내 다중 대화 시 슬래시(/) 대신 넷플릭스 표준 하이픈(`- `) 자동 줄바꿈 포맷팅 적용 (불필요한 `[화자]` 태그 배제)
-2. **다양한 작업 모드**:
-   - **자막 없는 동영상**: 오디오 추출 ➔ 정밀 음성인식(STT) ➔ Gemini 번역/교정 ➔ `.ko.srt` 생성
-   - **기존 외국어/오탈자 자막**: 기존 자막 파싱 ➔ Gemini 번역/교정 ➔ `.ko.srt` 생성
-3. **폴더 일괄(Batch) 처리 & 단일 정밀 처리**:
-   - 수십 개의 동영상이 있는 폴더를 통째로 스캔하여 원클릭 일괄 변환
-4. **시각적 웹 대시보드 (Streamlit)** & **터미널 CLI** 동시 지원
+## 기능
 
----
+- 자막이 없는 동영상: 음성 추출 → 음성 인식 → 번역·교정 → `.ko.srt` 저장
+- 자막이 있는 동영상: 기존 자막을 읽어 번역·교정
+- 폴더 일괄 처리(하위 폴더 포함 가능), 원본 언어 지정, 번역 지시 추가
+- 웹 화면(Streamlit)과 명령줄을 모두 지원
 
-## 🛠️ 사전 준비 (Setup)
+## 품질을 위해 손본 것
 
-1. **환경 변수 설정**:
-   - `.env.example` 파일을 복사하여 `.env` 파일을 생성하고 [Google AI Studio](https://aistudio.google.com/)에서 발급받은 API 키를 입력합니다.
-   ```env
-   GEMINI_API_KEY="your_gemini_api_key_here"
-   ```
-2. **필수 패키지 설치**:
-   ```bash
-   pip install -r requirements.txt
-   ```
+오래된 외국 영화와 다큐멘터리처럼 까다로운 영상으로 시험하며 고쳤습니다.
 
----
+- 영상 앞부분의 음악만 듣고 언어를 잘못 알아듣거나 같은 문구를 되풀이하는 현상을 걸러 냅니다.
+- 전화기 소리나 배경음악 속 대사가 무음으로 처리되어 잘려 나가지 않게 했습니다.
+- 단어 단위 시간 정보로 자막을 문장 단위로 나눠, 싱크가 밀리거나 단어 중간에서 끊기지 않게 했습니다.
+- 번역 결과의 줄 번호가 원문과 하나씩 맞는지 검사하고, 어긋나면 묶음을 반으로 나눠 다시 번역합니다.
+- 한 자막에 두 사람의 대화가 섞이면 줄을 나눠 표시합니다.
+- GPU가 없거나 GPU 오류가 나면 CPU로 자동 전환합니다.
 
-## 🚀 빠른 실행 방법
+## 기술
 
-### 1. 웹 GUI 대시보드 실행 (추천)
-- 프로젝트 폴더에서 **`run_app.bat`** 파일을 더블클릭하거나, 터미널에서 다음 명령어를 실행합니다:
+- faster-whisper(음성 인식, 기본 `large-v3` 모델)
+- Google Gemini(번역·교정, 기본 `gemini-3.1-flash-lite`, 바꿀 수 있음)
+- Streamlit(웹 화면), FFmpeg(음성 추출), pysubs2(자막 파일)
+
+## 폴더
+
+| 위치 | 내용 |
+|---|---|
+| `app.py`, `main.py` | 웹 화면과 명령줄 실행 |
+| `config.py` | 모델, 번역 지시, 하드웨어 설정 |
+| `core/` | 음성 추출, 음성 인식, 번역·교정, 자막 읽기·쓰기 |
+| `build_portable.py` | 실행에 필요한 것을 한 폴더로 묶는 스크립트 |
+| `tools/` | Windows용 GPU 안정화 설정 |
+
+## 실행
+
 ```bash
-.\.venv\Scripts\streamlit.exe run app.py
-```
-- 브라우저(`http://localhost:8501`)가 자동으로 열립니다.
+pip install -r requirements.txt
+# .env.example 을 .env 로 복사하고 GEMINI_API_KEY 를 넣습니다
 
-### 2. 터미널(CLI) 명령어로 실행
-
-#### ① 단일 동영상 또는 자막 파일 변환
-```bash
-.\.venv\Scripts\python.exe main.py "D:\Videos\lecture.mp4"
+streamlit run app.py                              # 웹 화면 (http://localhost:8501)
+python main.py "D:\Videos\lecture.mp4"            # 파일 하나
+python main.py --folder "D:\Videos" --recursive   # 폴더 전체
 ```
 
-#### ② 폴더 내 모든 동영상 일괄(Batch) 변환
-```bash
-.\.venv\Scripts\python.exe main.py --folder "D:\Videos\Movies"
-```
+- FFmpeg가 필요합니다(`bin/ffmpeg.exe` 또는 시스템에 설치된 것).
+- NVIDIA GPU로 빠르게 돌리려면 CUDA용 PyTorch를 따로 설치합니다. 없으면 CPU로 돌아갑니다.
+- Windows에서 `.venv` 가상환경에 설치했다면 `run_app.bat`을 더블클릭해 웹 화면을 열 수 있습니다.
 
-#### ③ 맞춤 번역 프롬프트 추가 전달
-```bash
-.\.venv\Scripts\python.exe main.py "D:\Videos\tech.mp4" --instructions "격식 있는 존댓말 유지, IT 전문 용어 원어 병기"
-```
+## 한계와 다음 단계
 
----
-
-## 📂 프로젝트 구조
-
-```text
-make_subtitle_4_local_videos/
-├── .venv/                      # Python 가상환경
-├── .env                        # Gemini API 키 설정 파일
-├── config.py                   # 모델 및 프롬프트 기본 설정
-├── app.py                      # Streamlit 웹 GUI 대시보드
-├── main.py                     # CLI 터미널 실행기
-├── run_app.bat                 # 윈도우 원클릭 실행 배치 파일
-│
-├── core/                       # 핵심 처리 엔진
-│   ├── audio_extractor.py      # FFmpeg 16kHz WAV 오디오 추출기
-│   ├── transcriber.py          # faster-whisper STT 엔진 (GPU 가속)
-│   ├── cleaner_translator.py   # Gemini 3.7 Flash 번역 및 맞춤법/띄어쓰기 정제기
-│   ├── subtitle_parser.py      # 자막 읽기/쓰기/타임코드 파서
-│   └── pipeline.py             # 전체 작업 흐름 총괄 파이프라인
-│
-└── tests/                      # 테스트용 샘플 데이터
-```
+- 지인에게 건네려고 실행에 필요한 것을 한 폴더로 묶었더니 압축해도 약 2.9GB여서 설치부터 막혔습니다.
+  대부분은 PyTorch, CUDA 라이브러리, 음성 인식 모델입니다.
+- 그래서 무거운 구성 요소는 직접 배포하지 않고, 작은 설치 도우미가 사용자 컴퓨터에서 공식 저장소(PyPI, Hugging Face)로부터
+  직접 받게 하는 구조를 설계했습니다. 영상은 서버로 보내지 않고 사용자 컴퓨터에서 처리합니다. 구현은 다음 단계입니다.
+- 번역할 대사 텍스트는 Google Gemini로 전송됩니다. 영상과 음성은 전송하지 않습니다.
