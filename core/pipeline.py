@@ -1,3 +1,6 @@
+import hashlib
+import json
+import os
 import time
 from pathlib import Path
 from typing import List, Optional, Callable, Dict, Any
@@ -6,7 +9,12 @@ from config import (
     SUPPORTED_VIDEO_EXTS,
     SUPPORTED_SUBTITLE_EXTS,
     SUPPORTED_AUDIO_EXTS,
+    CHECKPOINT_BLOCK_MINUTES,
+    CHECKPOINT_COOLDOWN_SEC,
+    CHECKPOINT_DIR,
 )
+
+CHECKPOINT_VERSION = 1
 from core.audio_extractor import AudioExtractor, audio_extractor
 from core.transcriber import WhisperTranscriber, transcriber
 from core.cleaner_translator import GeminiSubtitleCleaner, cleaner_translator
@@ -129,43 +137,188 @@ class SubtitlePipeline:
             notify(f"🎉 자막 생성 완료: {out_file}", 100.0)
             return out_file
 
-        # Case C: Video / Audio without subtitle -> Full STT + Translation Pipeline
+        # Case C: Video / Audio without subtitle -> STT + Translation, block by block with checkpoints
+        return self._process_media_resumable(
+            input_file, output_srt_path, source_language, custom_instructions, notify
+        )
+
+    # ------------------------------------------------------------------
+    # Checkpointed STT + translation for long media
+    # ------------------------------------------------------------------
+    @staticmethod
+    def checkpoint_path(input_file: str | Path) -> Path:
+        """Checkpoint file for this exact media file (changes if the file is replaced or edited)."""
+        p = Path(input_file).resolve()
+        st = p.stat()
+        key = hashlib.sha1(f"{p}|{st.st_size}|{st.st_mtime_ns}".encode("utf-8")).hexdigest()[:16]
+        return CHECKPOINT_DIR / f"{key}.json"
+
+    @classmethod
+    def has_checkpoint(cls, input_file: str | Path) -> bool:
+        try:
+            return cls.checkpoint_path(input_file).exists()
+        except OSError:
+            return False
+
+    @staticmethod
+    def _save_checkpoint(path: Path, state: dict) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(state, ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp, path)  # atomic: a crash mid-write never corrupts the checkpoint
+
+    @staticmethod
+    def _load_checkpoint(path: Path) -> Optional[dict]:
+        if not path.exists():
+            return None
+        try:
+            state = json.loads(path.read_text(encoding="utf-8"))
+            if state.get("version") == CHECKPOINT_VERSION:
+                return state
+        except (OSError, ValueError):
+            pass
+        return None
+
+    @staticmethod
+    def _items_from_state(state: dict) -> List[SubtitleItem]:
+        return [
+            SubtitleItem(
+                index=i,
+                start_ms=d["start_ms"],
+                end_ms=d["end_ms"],
+                text=d["text"],
+                translated_text=d.get("translated_text"),
+            )
+            for i, d in enumerate(state["translated_items"], start=1)
+        ]
+
+    def _process_media_resumable(
+        self,
+        input_file: Path,
+        output_srt_path: Path,
+        source_language: Optional[str],
+        custom_instructions: Optional[str],
+        notify: Callable[[str, float], None],
+    ) -> Path:
+        """
+        Transcribes and translates in blocks of CHECKPOINT_BLOCK_MINUTES of audio.
+        After each block: translation is appended to the .ko.srt (usable partial result) and the
+        checkpoint is saved. Re-running the same file after a crash resumes from the checkpoint.
+        """
+        ckpt_path = self.checkpoint_path(input_file)
+        state = self._load_checkpoint(ckpt_path)
+        if state:
+            done_min = state["stt_segments"][-1]["end"] / 60 if state["stt_segments"] else 0.0
+            notify(
+                f"⏯️ 이전 작업 이어하기: 음성 인식 {done_min:.1f}분, "
+                f"번역 {len(state['translated_items'])}개 항목까지 완료된 지점부터 재개합니다.",
+                5.0,
+            )
+        else:
+            state = {
+                "version": CHECKPOINT_VERSION,
+                "source": str(input_file),
+                "language": source_language,
+                "duration": None,
+                "stt_segments": [],
+                "stt_complete": False,
+                "translated_upto": 0,  # number of stt_segments already translated
+                "translated_items": [],
+            }
+
+        block_sec = max(0.0, CHECKPOINT_BLOCK_MINUTES * 60)
+        last_save = [time.time()]
+
+        def progress_pct() -> float:
+            dur = state.get("duration") or 0
+            done = state["stt_segments"][-1]["end"] if state["stt_segments"] else 0.0
+            return 10.0 + 88.0 * min(1.0, done / dur) if dur else 10.0
+
+        def translate_pending(final: bool) -> None:
+            pending = state["stt_segments"][state["translated_upto"]:]
+            if pending:
+                span = ""
+                prev_items = state["translated_items"]
+                items = self.stt.segments_to_items(
+                    pending,
+                    state["language"],
+                    start_index=len(prev_items) + 1,
+                    min_start_ms=prev_items[-1]["end_ms"] if prev_items else 0,
+                )
+                if items:
+                    span = f"{items[0].start_ms/60000:.1f}~{items[-1].end_ms/60000:.1f}분"
+
+                    def sub_callback(current, total, msg):
+                        notify(f"✨ [{span} 구간] {msg}", progress_pct())
+
+                    items = self.cleaner.process_subtitles(
+                        items=items,
+                        custom_instructions=custom_instructions,
+                        progress_callback=sub_callback,
+                    )
+                    prev_items.extend(
+                        {
+                            "start_ms": it.start_ms,
+                            "end_ms": it.end_ms,
+                            "text": it.text,
+                            "translated_text": it.translated_text,
+                        }
+                        for it in items
+                    )
+                state["translated_upto"] += len(pending)
+                self._save_checkpoint(ckpt_path, state)
+                last_save[0] = time.time()
+                if not final:
+                    SubtitleParser.save_srt(self._items_from_state(state), output_srt_path, use_translated=True)
+                    notify(f"💾 {span} 구간 번역 완료 — 중간 결과 저장됨", progress_pct())
+            if not final and CHECKPOINT_COOLDOWN_SEC > 0:
+                notify(f"🧊 GPU 휴식 {CHECKPOINT_COOLDOWN_SEC:.0f}초...", progress_pct())
+                time.sleep(CHECKPOINT_COOLDOWN_SEC)
+
+        def on_segment(seg_dict: dict, lang: str) -> None:
+            state["language"] = state["language"] or lang
+            state["stt_segments"].append(seg_dict)
+            pending = state["stt_segments"][state["translated_upto"]:]
+            if block_sec > 0 and pending[-1]["end"] - pending[0]["start"] >= block_sec:
+                translate_pending(final=False)
+            elif time.time() - last_save[0] >= 15.0:
+                self._save_checkpoint(ckpt_path, state)
+                last_save[0] = time.time()
+
         temp_wav_path = None
         try:
-            # 1. Audio Extraction
-            notify(f"🎵 동영상에서 오디오 추출 중 (FFmpeg): {input_file.name}", 10.0)
-            temp_wav_path = self.extractor.extract_audio(input_file)
+            if not state["stt_complete"]:
+                notify(f"🎵 동영상에서 오디오 추출 중 (FFmpeg): {input_file.name}", 7.0)
+                temp_wav_path = self.extractor.extract_audio(input_file)
 
-            # 2. Whisper STT
-            hw_label = f"GPU ({self.stt.device_index})" if self.stt.device == "cuda" else "CPU"
-            notify(f"🎙️ 로컬 {hw_label} 음성 인식(STT) 준비 중...", 30.0)
-            
-            def stt_callback(idx, current_sec, total_sec, msg):
-                ratio = min(1.0, current_sec / max(0.1, total_sec))
-                pct = 30.0 + ratio * 35.0
-                notify(f"🎙️ {msg}", pct)
+                hw_label = f"GPU ({self.stt.device_index})" if self.stt.device == "cuda" else "CPU"
+                notify(f"🎙️ 로컬 {hw_label} 음성 인식(STT) 준비 중...", 10.0)
 
-            items = self.stt.transcribe(
-                audio_path=temp_wav_path,
-                language=source_language,
-                progress_callback=stt_callback,
-            )
-            notify(f"✅ 음성 인식 완료: 총 {len(items)}개 자막 구간 추출됨", 65.0)
+                def stt_callback(idx, current_sec, total_sec, msg):
+                    if total_sec > 1.0:
+                        state["duration"] = total_sec
+                    notify(f"🎙️ {msg}", progress_pct())
 
-            # 3. Gemini Translation & Grammar/Spacing Cleaning
-            def sub_callback(current, total, msg):
-                pct = 65.0 + (current / max(1, total)) * 30.0
-                notify(f"✨ {msg}", pct)
+                start_offset = state["stt_segments"][-1]["end"] if state["stt_segments"] else 0.0
+                self.stt.transcribe_segments(
+                    audio_path=temp_wav_path,
+                    language=state["language"],
+                    progress_callback=stt_callback,
+                    start_offset=start_offset,
+                    on_segment=on_segment,
+                )
+                state["stt_complete"] = True
+                self._save_checkpoint(ckpt_path, state)
 
-            items = self.cleaner.process_subtitles(
-                items=items,
-                custom_instructions=custom_instructions,
-                progress_callback=sub_callback,
-            )
+            # Translate whatever is left after the last full block
+            translate_pending(final=True)
 
-            # 4. Save Final Subtitle
-            notify(f"💾 최종 한국어 자막 저장 중: {output_srt_path.name}", 95.0)
-            out_file = SubtitleParser.save_srt(items, output_srt_path, use_translated=True)
+            notify(f"💾 최종 한국어 자막 저장 중: {output_srt_path.name}", 99.0)
+            out_file = SubtitleParser.save_srt(self._items_from_state(state), output_srt_path, use_translated=True)
+            try:
+                ckpt_path.unlink()
+            except OSError:
+                pass
             notify(f"🎉 자막 생성 완료: {out_file}", 100.0)
             return out_file
 

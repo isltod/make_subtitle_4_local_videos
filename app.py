@@ -231,12 +231,13 @@ with tab_batch:
                     # Check for existing subtitle
                     has_sub = SubtitlePipeline._find_existing_subtitle(p) is not None
                     has_ko = p.with_name(f"{p.stem}.ko.srt").exists()
+                    resumable = SubtitlePipeline.has_checkpoint(p)
                     files_found.append({
                         "파일명": p.name,
                         "상대 경로": str(p.relative_to(folder_path)),
                         "용량(MB)": f"{p.stat().st_size / (1024*1024):.1f}",
                         "기존 자막": "✅ 있음" if has_sub else "❌ 없음 (STT 수행)",
-                        "한국어 자막(.ko)": "🎉 이미 존재" if has_ko else "대기 중",
+                        "한국어 자막(.ko)": "⏯️ 중단됨 (이어하기)" if resumable else ("🎉 이미 존재" if has_ko else "대기 중"),
                         "full_path": str(p),
                     })
 
