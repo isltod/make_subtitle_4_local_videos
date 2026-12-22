@@ -19,38 +19,31 @@ print("=" * 60)
 print(f"🐍 Python Executable: {sys.executable}")
 print(f"🐍 Python Version: {sys.version.split()[0]}")
 
-# 2. Check PyTorch & GPU / CUDA
+# 2. Check GPU
 print("-" * 60)
-print("🎮 Checking GPU & PyTorch CUDA acceleration...")
-try:
-    import torch
-    print(f"✅ PyTorch Version: {torch.__version__}")
-    cuda_available = torch.cuda.is_available()
-    print(f"CUDA Available: {cuda_available}")
-    if cuda_available:
-        gpu_count = torch.cuda.device_count()
-        print(f"GPU Count: {gpu_count}")
-        for i in range(gpu_count):
-            name = torch.cuda.get_device_name(i)
-            vram = torch.cuda.get_device_properties(i).total_memory / (1024 ** 3)
-            print(f"  - GPU [{i}]: {name} ({vram:.2f} GB VRAM)")
-    else:
-        print("⚠️ CUDA is not available in PyTorch.")
-except Exception as e:
-    print(f"❌ PyTorch Check Error: {e}")
+print("🎮 Checking NVIDIA GPU...")
+from core.cuda_runtime import find_cublas_dir, list_cuda_devices
+devices = list_cuda_devices()
+for d in devices:
+    print(f"  - GPU [{d.index}]: {d.name} ({d.vram_gb:.2f} GB VRAM, Compute Capability {d.cc_major}.{d.cc_minor})")
+if not devices:
+    print("ℹ️ CUDA 12용 드라이버가 있는 NVIDIA GPU가 없습니다. CPU로 실행됩니다.")
+else:
+    print(f"cuBLAS: {find_cublas_dir() or '첫 실행 때 내려받습니다'}")
 
 # 3. Check faster-whisper & ctranslate2
 print("-" * 60)
 print("🎙️ Checking faster-whisper (STT Engine)...")
 try:
     import faster_whisper
-    import ctranslate2
+    from config import WHISPER_COMPUTE_TYPE, WHISPER_HARDWARE_DESC, WHISPER_MODEL_SIZE
+    from core.assets import model_dir
     print(f"✅ faster-whisper Version: {faster_whisper.__version__}")
-    dev_count = ctranslate2.get_cuda_device_count()
-    cuda_types = ctranslate2.get_supported_compute_types("cuda") if dev_count > 0 else []
-    print(f"CTranslate2 CUDA devices: {dev_count}, Supported compute types: {cuda_types}")
+    print(f"Selected device: {WHISPER_HARDWARE_DESC} ({WHISPER_COMPUTE_TYPE})")
+    has_model = (model_dir(WHISPER_MODEL_SIZE) / "model.bin").exists()
+    print(f"Model [{WHISPER_MODEL_SIZE}]: {'있음' if has_model else '첫 실행 때 내려받습니다'}")
 except Exception as e:
-    print(f"ℹ️ faster-whisper test status: {e}")
+    print(f"❌ faster-whisper check error: {e}")
 
 # 4. Check Gemini API Connection
 print("-" * 60)
@@ -62,18 +55,14 @@ else:
     masked_key = gemini_key[:6] + "..." + gemini_key[-4:] if len(gemini_key) > 10 else "***"
     print(f"🔑 API Key Found: {masked_key}")
     try:
-        from google import genai
-        client = genai.Client(api_key=gemini_key)
-        
-        # Test generation with the latest Gemini 3.7 Flash
-        target_model = 'gemini-3.7-flash'
-        print(f"🚀 Testing Target Model: [{target_model}]...")
-        response = client.models.generate_content(
-            model=target_model,
-            contents='안녕! Gemini 3.7 Flash API가 정상 연결되었는지 한 문장으로 확인해줘.',
-        )
-        print(f"✅ Gemini API Test Succeeded with model: [{target_model}]")
-        print(f"🤖 Response: {response.text.strip()}")
+        from core.cleaner_translator import GeminiSubtitleCleaner
+        from core.subtitle_parser import SubtitleItem
+        item = SubtitleItem(index=1, start_ms=0, end_ms=1000, text="Hello, nice to meet you.")
+        GeminiSubtitleCleaner().process_subtitles([item])
+        if item.translated_text and item.translated_text != item.text:
+            print(f"✅ Gemini API Test Succeeded: {item.text} -> {item.translated_text}")
+        else:
+            print("❌ Gemini API Test Failed: 번역 결과가 없습니다.")
     except Exception as e:
         print(f"❌ Gemini API Test Failed: {e}")
 

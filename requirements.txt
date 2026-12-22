@@ -1,9 +1,14 @@
-faster-whisper>=1.0.0
-google-genai>=0.1.1
-python-dotenv>=1.0.0
-pysubs2>=1.7.0
-tqdm>=4.66.0
-rich>=13.7.0
-typing_extensions>=4.10.0
-streamlit>=1.35.0
-
+# Exact versions the subtitle quality was tuned and tested with.
+# PyTorch, cuDNN and ffmpeg are not needed: the model and cuBLAS (NVIDIA GPUs) are downloaded
+# on the first run by core/assets.py, and audio is read with PyAV.
+faster-whisper==1.2.1
+ctranslate2==4.8.1
+av==17.1.0
+onnxruntime==1.23.2
+numpy==2.2.6
+pysubs2==1.8.1
+charset-normalizer==3.5.1
+requests==2.34.2
+python-dotenv==1.2.3
+streamlit==1.61.1
+pandas==2.3.3

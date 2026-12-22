@@ -2,6 +2,8 @@ import os
 from pathlib import Path
 from dotenv import load_dotenv
 
+from core.cuda_runtime import list_cuda_devices
+
 # Load .env file from project root
 load_dotenv()
 
@@ -29,31 +31,22 @@ def get_hardware_config():
         return env_device, env_compute, f"{env_device.upper()} ({env_compute})", env_idx
 
     try:
-        import torch
         import ctranslate2
 
-        cuda_count = ctranslate2.get_cuda_device_count()
-        if torch.cuda.is_available() and cuda_count > 0:
+        # CTranslate2 CUDA 12 builds require Compute Capability >= 6.0
+        usable = [d for d in list_cuda_devices() if d.cc_major >= 6]
+        if usable and ctranslate2.get_cuda_device_count() > 0:
             supported = ctranslate2.get_supported_compute_types("cuda")
-            best_gpu = None  # (vram_gb, idx, name)
-
-            for idx in range(min(torch.cuda.device_count(), cuda_count)):
-                props = torch.cuda.get_device_properties(idx)
-                # CTranslate2 CUDA 12 builds require Compute Capability >= 6.0
-                if props.major < 6:
-                    continue
-                vram_gb = props.total_memory / (1024**3)
-                if best_gpu is None or vram_gb > best_gpu[0]:
-                    best_gpu = (vram_gb, idx, props.name)
-
-            if best_gpu is not None:
-                vram_gb, idx, gpu_name = best_gpu
-                if "float16" in supported and vram_gb >= 6.0:
-                    return "cuda", "float16", f"NVIDIA GPU ({gpu_name}, VRAM {vram_gb:.1f}GB)", idx
-                elif "int8_float16" in supported and vram_gb >= 4.0:
-                    return "cuda", "int8_float16", f"NVIDIA GPU ({gpu_name}, VRAM {vram_gb:.1f}GB - 경량 가속)", idx
-                elif vram_gb >= 6.0:
-                    return "cuda", "float32", f"NVIDIA GPU ({gpu_name}, VRAM {vram_gb:.1f}GB)", idx
+            gpu = max(usable, key=lambda d: d.vram_gb)
+            desc = f"NVIDIA GPU ({gpu.name}, VRAM {gpu.vram_gb:.1f}GB"
+            if env_compute in supported:  # WHISPER_COMPUTE_TYPE alone overrides the automatic choice
+                return "cuda", env_compute, f"{desc})", gpu.index
+            if "float16" in supported and gpu.vram_gb >= 6.0:
+                return "cuda", "float16", f"{desc})", gpu.index
+            elif "int8_float16" in supported and gpu.vram_gb >= 4.0:
+                return "cuda", "int8_float16", f"{desc} - 경량 가속)", gpu.index
+            elif gpu.vram_gb >= 6.0:
+                return "cuda", "float32", f"{desc})", gpu.index
     except Exception:
         pass
 

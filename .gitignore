@@ -39,6 +39,7 @@ wheels/
 # ==========================================
 models/
 .models/
+runtime/
 *.bin
 *.pt
 *.pth

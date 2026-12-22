@@ -17,8 +17,31 @@ from config import (
 CHECKPOINT_VERSION = 1
 from core.audio_extractor import AudioExtractor, audio_extractor
 from core.transcriber import WhisperTranscriber, transcriber
-from core.cleaner_translator import GeminiSubtitleCleaner, cleaner_translator
+from core.cleaner_translator import GeminiSubtitleCleaner
 from core.subtitle_parser import SubtitleParser, SubtitleItem
+
+
+class SoftStopRequested(BaseException):
+    """
+    Raised from a progress callback to ask for a graceful stop ("soft stop").
+
+    For video/audio jobs the pipeline then stops speech recognition at the current segment,
+    translates everything recognized so far, writes the partial .ko.srt, saves the checkpoint and
+    re-raises this exception with `partial_srt` / `done_minutes` filled in. Re-running the same file
+    resumes from that point.
+
+    BaseException (like KeyboardInterrupt) so generic `except Exception` recovery code in the
+    transcriber/translator never swallows it. `cause` lets a UI keep the event that triggered the
+    stop (e.g. Streamlit's rerun request) and re-raise it once the cleanup is done.
+    """
+
+    def __init__(self, cause: Optional[BaseException] = None):
+        super().__init__("soft stop requested")
+        self.cause = cause
+        self.partial_srt: Optional[Path] = None
+        self.done_minutes: float = 0.0
+        self.total_minutes: Optional[float] = None
+        self.translated_items: int = 0
 
 
 class SubtitlePipeline:
@@ -32,7 +55,7 @@ class SubtitlePipeline:
     ):
         self.extractor = extractor or audio_extractor
         self.stt = stt or transcriber
-        self.cleaner = cleaner or cleaner_translator
+        self.cleaner = cleaner or GeminiSubtitleCleaner()
 
     def process_file(
         self,
@@ -228,13 +251,14 @@ class SubtitlePipeline:
 
         block_sec = max(0.0, CHECKPOINT_BLOCK_MINUTES * 60)
         last_save = [time.time()]
+        emit = [notify]  # swapped for a non-raising notifier while a soft stop is being finalized
 
         def progress_pct() -> float:
             dur = state.get("duration") or 0
             done = state["stt_segments"][-1]["end"] if state["stt_segments"] else 0.0
             return 10.0 + 88.0 * min(1.0, done / dur) if dur else 10.0
 
-        def translate_pending(final: bool) -> None:
+        def translate_pending(final: bool, stopping: bool = False) -> None:
             pending = state["stt_segments"][state["translated_upto"]:]
             if pending:
                 span = ""
@@ -249,7 +273,7 @@ class SubtitlePipeline:
                     span = f"{items[0].start_ms/60000:.1f}~{items[-1].end_ms/60000:.1f}분"
 
                     def sub_callback(current, total, msg):
-                        notify(f"✨ [{span} 구간] {msg}", progress_pct())
+                        emit[0](f"✨ [{span} 구간] {msg}", progress_pct())
 
                     items = self.cleaner.process_subtitles(
                         items=items,
@@ -270,9 +294,9 @@ class SubtitlePipeline:
                 last_save[0] = time.time()
                 if not final:
                     SubtitleParser.save_srt(self._items_from_state(state), output_srt_path, use_translated=True)
-                    notify(f"💾 {span} 구간 번역 완료 — 중간 결과 저장됨", progress_pct())
-            if not final and CHECKPOINT_COOLDOWN_SEC > 0:
-                notify(f"🧊 GPU 휴식 {CHECKPOINT_COOLDOWN_SEC:.0f}초...", progress_pct())
+                    emit[0](f"💾 {span} 구간 번역 완료 — 중간 결과 저장됨", progress_pct())
+            if not final and not stopping and CHECKPOINT_COOLDOWN_SEC > 0:
+                emit[0](f"🧊 GPU 휴식 {CHECKPOINT_COOLDOWN_SEC:.0f}초...", progress_pct())
                 time.sleep(CHECKPOINT_COOLDOWN_SEC)
 
         def on_segment(seg_dict: dict, lang: str) -> None:
@@ -285,11 +309,19 @@ class SubtitlePipeline:
                 self._save_checkpoint(ckpt_path, state)
                 last_save[0] = time.time()
 
-        temp_wav_path = None
         try:
             if not state["stt_complete"]:
-                notify(f"🎵 동영상에서 오디오 추출 중 (FFmpeg): {input_file.name}", 7.0)
-                temp_wav_path = self.extractor.extract_audio(input_file)
+                # First run only: fetch the model / GPU files (resumes if stopped midway)
+                self.stt.prepare(lambda msg, frac: notify(f"⬇️ {msg}", 1.0 + 5.0 * frac))
+
+                notify(f"🎵 동영상에서 오디오 읽는 중: {input_file.name}", 7.0)
+                audio = self.extractor.load_audio(
+                    input_file,
+                    lambda done, total: notify(
+                        f"🎵 동영상에서 오디오 읽는 중: {done / 60:.0f}분 / {total / 60:.0f}분",
+                        7.0 + 3.0 * min(1.0, done / total if total else 0.0),
+                    ),
+                )
 
                 hw_label = f"GPU ({self.stt.device_index})" if self.stt.device == "cuda" else "CPU"
                 notify(f"🎙️ 로컬 {hw_label} 음성 인식(STT) 준비 중...", 10.0)
@@ -297,11 +329,11 @@ class SubtitlePipeline:
                 def stt_callback(idx, current_sec, total_sec, msg):
                     if total_sec > 1.0:
                         state["duration"] = total_sec
-                    notify(f"🎙️ {msg}", progress_pct())
+                    emit[0](f"🎙️ {msg}", progress_pct())
 
                 start_offset = state["stt_segments"][-1]["end"] if state["stt_segments"] else 0.0
                 self.stt.transcribe_segments(
-                    audio_path=temp_wav_path,
+                    audio,
                     language=state["language"],
                     progress_callback=stt_callback,
                     start_offset=start_offset,
@@ -322,13 +354,29 @@ class SubtitlePipeline:
             notify(f"🎉 자막 생성 완료: {out_file}", 100.0)
             return out_file
 
-        finally:
-            # Cleanup temporary wav file
-            if temp_wav_path and Path(temp_wav_path).exists():
+        except SoftStopRequested as stop:
+            # Graceful stop: keep what is done so far as a usable partial subtitle + checkpoint.
+            def quiet_notify(msg: str, pct: float):
                 try:
-                    Path(temp_wav_path).unlink()
-                except Exception:
-                    pass
+                    notify(msg, pct)
+                except BaseException:  # UI may raise again (another click / closed page): keep going
+                    print(f"[{pct:5.1f}%] {msg}")
+
+            emit[0] = quiet_notify
+            done_min = state["stt_segments"][-1]["end"] / 60 if state["stt_segments"] else 0.0
+            quiet_notify(f"⏸️ 멈춤 요청 — {done_min:.1f}분까지 인식된 부분을 번역·저장하고 멈춥니다...", progress_pct())
+            translate_pending(final=False, stopping=True)
+            if state["stt_segments"] or state["translated_items"]:
+                self._save_checkpoint(ckpt_path, state)
+            stop.done_minutes = done_min
+            stop.total_minutes = (state.get("duration") or 0) / 60 or None
+            stop.translated_items = len(state["translated_items"])
+            stop.partial_srt = output_srt_path if state["translated_items"] and output_srt_path.exists() else None
+            quiet_notify(
+                f"⏸️ {done_min:.1f}분까지 저장하고 멈췄습니다 (번역 {stop.translated_items}개). 같은 파일을 다시 실행하면 이어서 진행합니다.",
+                progress_pct(),
+            )
+            raise
 
     def process_folder(
         self,
@@ -391,7 +439,3 @@ class SubtitlePipeline:
                     if cand_lang.exists() and not cand_lang.name.endswith(".ko.srt"):
                         return cand_lang
         return None
-
-
-# Quick singleton instance
-pipeline = SubtitlePipeline()

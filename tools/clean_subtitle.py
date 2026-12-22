@@ -40,9 +40,9 @@ def clean_file(path: Path, retranslate: bool = True) -> None:
     print(f"✂️ 정리된 항목: {changed}개 / 전체 {len(items)}개, 일본어 잔여: {len(residue)}개")
 
     if residue and retranslate:
-        from core.cleaner_translator import cleaner_translator
+        from core.cleaner_translator import GeminiSubtitleCleaner
 
-        remaining = cleaner_translator.fix_kana_residue(items)
+        remaining = GeminiSubtitleCleaner().fix_kana_residue(items)
         print(f"🌐 재번역 완료 (남은 일본어 항목: {remaining}개)")
 
     SubtitleParser.save_srt(items, path, use_translated=True)
