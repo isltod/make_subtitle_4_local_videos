@@ -115,12 +115,35 @@ def ensure_model(model_size: str, progress: Progress = None) -> str:
     return str(folder)
 
 
+def missing_model_bytes(model_size: str) -> int:
+    """Bytes ensure_model() would still download (0 when the model is ready or not pinned here)."""
+    if model_size not in _MODELS:
+        return 0
+    folder = model_dir(model_size)
+    missing = [f for f in _model_files(model_size) if not (folder / f.name).exists()]
+    return sum(f.size - min(f.size, _part_size(folder, f)) for f in missing)
+
+
+def _cublas_wheel() -> RemoteFile:
+    is_rtx50 = any(d.cc_major >= _RTX50_CC_MAJOR for d in list_cuda_devices())
+    return _CUBLAS_WHEEL_RTX50 if is_rtx50 else _CUBLAS_WHEEL
+
+
+def missing_cublas_bytes() -> int:
+    """Bytes ensure_cublas() would still download."""
+    if os.name != "nt" or find_cublas_dir() is not None:
+        return 0
+    wheel = _cublas_wheel()
+    if (CUBLAS_DIR.parent / wheel.name).exists():
+        return 0
+    return wheel.size - min(wheel.size, _part_size(CUBLAS_DIR.parent, wheel))
+
+
 def ensure_cublas(progress: Progress = None) -> None:
     """Downloads cuBLAS (Windows only) unless a usable copy already exists."""
     if os.name != "nt" or find_cublas_dir() is not None:
         return
-    is_rtx50 = any(d.cc_major >= _RTX50_CC_MAJOR for d in list_cuda_devices())
-    remote = _CUBLAS_WHEEL_RTX50 if is_rtx50 else _CUBLAS_WHEEL
+    remote = _cublas_wheel()
     download_dir = CUBLAS_DIR.parent
     _fetch_all([remote], download_dir, "GPU 가속 파일", progress, extra_space=800 * 1024**2)
 

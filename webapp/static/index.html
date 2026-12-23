@@ -1,0 +1,109 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>자막 작업 화면</title>
+<link rel="icon" href="icon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="app.css">
+</head>
+<body>
+<header class="top">
+  <a class="brand" href="#/"><img src="icon.svg" alt="" width="26" height="26">자막 작업 화면</a>
+  <span id="hardware" class="muted"></span>
+  <button id="open-settings" class="quiet">설정</button>
+</header>
+<p id="offline" class="banner" role="alert" hidden>프로그램이 꺼져 있어요. 실행 파일을 다시 열면 이 화면이 이어집니다.</p>
+
+<main id="list-view">
+  <section id="setup" class="setup" hidden aria-labelledby="setup-title">
+    <h2 id="setup-title">시작하기 전에</h2>
+    <div id="setup-key" class="step">
+      <div>
+        <b>Gemini API 키 연결</b>
+        <p class="muted">대사를 번역할 때 써요. <a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener noreferrer">Google AI Studio</a>에서 무료로 만들 수 있어요. 키는 이 PC에만 저장돼요.</p>
+      </div>
+      <form class="key-form"><input type="password" name="key" aria-label="Gemini API 키" placeholder="키 붙여 넣기" autocomplete="off" required><button>연결</button></form>
+    </div>
+    <div id="setup-files" class="step">
+      <div>
+        <b>필요한 파일 내려받기</b>
+        <p id="setup-files-text" class="muted"></p>
+        <div id="setup-bar" class="bar" hidden><i></i></div>
+        <p id="setup-error" class="bad" hidden></p>
+      </div>
+      <button id="setup-download">내려받기</button>
+    </div>
+  </section>
+
+  <section class="tools" aria-label="영상 추가와 시작">
+    <button id="add-files">영상 추가</button>
+    <button id="add-folder">폴더 추가</button>
+    <label class="check"><input type="checkbox" id="include_subfolders" data-setting>하위 폴더 포함</label>
+    <span class="grow"></span>
+    <label class="inline">영상 언어
+      <select id="language" data-setting>
+        <option value="">자동 감지</option><option value="ja">일본어</option><option value="en">영어</option><option value="zh">중국어</option><option value="ko">한국어</option>
+      </select>
+    </label>
+    <button id="start" class="primary" disabled>시작</button>
+  </section>
+  <details class="by-path">
+    <summary>경로를 붙여 넣어 추가</summary>
+    <form id="path-form"><input name="path" aria-label="영상이나 폴더의 전체 경로" placeholder="D:\Videos\강의.mp4" required><button>추가</button></form>
+  </details>
+
+  <div id="jobs"></div>
+  <div id="empty" class="empty" hidden>
+    <p><b>자막을 만들 영상을 추가해 주세요</b></p>
+    <p class="muted">자막은 영상과 같은 폴더에 만들어져요. 영상과 음성은 이 PC 밖으로 나가지 않고, 번역할 대사만 Google Gemini로 보내요.</p>
+  </div>
+  <p class="end"><button id="clear-done" class="quiet" hidden>끝난 영상을 목록에서 치우기</button></p>
+</main>
+
+<main id="edit-view" hidden>
+  <div class="edit-head">
+    <a href="#/" class="back">← 목록</a>
+    <h1 id="edit-name"></h1>
+    <span class="grow"></span>
+    <button id="edit-save" class="primary" disabled>저장</button>
+  </div>
+  <p id="edit-note" class="banner calm" hidden></p>
+  <div class="edit-body">
+    <div class="player" id="player">
+      <div class="screen"><video id="video" controls preload="metadata"></video><p id="caption" aria-hidden="true"></p></div>
+      <p class="muted" id="player-note">시간을 누르면 그 장면부터 재생해요.</p>
+    </div>
+    <div class="lines">
+      <div class="find">
+        <input type="search" id="find" placeholder="자막에서 찾기" aria-label="자막에서 찾기">
+        <label class="check" id="check-label"><input type="checkbox" id="only-check"><span></span></label>
+      </div>
+      <ol id="lines"></ol>
+      <p id="no-lines" class="muted" hidden>맞는 줄이 없어요.</p>
+    </div>
+  </div>
+</main>
+
+<dialog id="settings" aria-labelledby="settings-title">
+  <h2 id="settings-title">설정</h2>
+  <p class="muted">바로 저장되고, 다음에 시작하는 영상부터 적용돼요.</p>
+  <label class="field">인식 방식<select id="preset" data-setting></select><small id="preset-help" class="muted"></small></label>
+  <label class="field">번역할 때 지킬 점<textarea id="instructions" data-setting rows="3" maxlength="2000" placeholder="예: 존댓말로 번역, 주인공 이름은 '하루'로 통일"></textarea></label>
+  <details>
+    <summary>모델과 세부 설정</summary>
+    <label class="field">음성 인식 모델<select id="whisper_model" data-setting></select><small class="muted">large-v3가 가장 정확해요. GPU가 없으면 small이나 medium이 훨씬 빨라요.</small></label>
+    <label class="field">번역 모델<select id="gemini_model" data-setting></select></label>
+    <label class="check"><input type="checkbox" id="vad_filter" data-setting>소리 없는 구간 건너뛰기 (작은 대사가 빠질 수 있어요)</label>
+  </details>
+  <div class="field">Gemini API 키 <span id="key-state" class="muted"></span>
+    <form class="key-form"><input type="password" name="key" aria-label="새 Gemini API 키" placeholder="새 키로 바꾸기" autocomplete="off" required><button>바꾸기</button></form>
+  </div>
+  <p class="end"><button id="close-settings" class="primary">닫기</button></p>
+</dialog>
+
+<dialog id="confirm"><p id="confirm-text"></p><p class="end"><button id="confirm-no">취소</button><button id="confirm-yes" class="primary"></button></p></dialog>
+<p id="toast" role="status" hidden></p>
+<script src="app.js"></script>
+</body>
+</html>

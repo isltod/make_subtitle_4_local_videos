@@ -65,6 +65,7 @@ class SubtitlePipeline:
         source_language: Optional[str] = None,
         custom_instructions: Optional[str] = None,
         progress_callback: Optional[Callable[[str, float], None]] = None,
+        use_found_subtitle: bool = True,
     ) -> Path:
         """
         Processes a single video or subtitle file and generates a clean Korean .srt file.
@@ -76,6 +77,7 @@ class SubtitlePipeline:
             source_language: Optional hint for audio language (e.g. 'en', 'ja', 'zh').
             custom_instructions: Optional instructions for Gemini (character tone, glossary).
             progress_callback: Optional callback(message, progress_percent_0_to_100).
+            use_found_subtitle: False runs speech recognition even when a same-name subtitle exists.
 
         Returns:
             Path to the generated clean .srt file.
@@ -141,7 +143,7 @@ class SubtitlePipeline:
             return out_file
 
         # Check if an existing same-named subtitle exists in the same folder
-        auto_found_sub = self._find_existing_subtitle(input_file)
+        auto_found_sub = self._find_existing_subtitle(input_file) if use_found_subtitle else None
         if auto_found_sub:
             notify(f"🔍 동일 폴더 내 기존 자막 자동 감지: {auto_found_sub.name}", 10.0)
             items = SubtitleParser.load(auto_found_sub)
@@ -182,6 +184,17 @@ class SubtitlePipeline:
             return cls.checkpoint_path(input_file).exists()
         except OSError:
             return False
+
+    @classmethod
+    def checkpoint_minutes(cls, input_file: str | Path) -> Optional[float]:
+        """Minutes already recognized by an unfinished run of this file, or None when there is none."""
+        try:
+            state = cls._load_checkpoint(cls.checkpoint_path(input_file))
+        except OSError:
+            return None
+        if state is None:
+            return None
+        return state["stt_segments"][-1]["end"] / 60 if state["stt_segments"] else 0.0
 
     @staticmethod
     def _save_checkpoint(path: Path, state: dict) -> None:
