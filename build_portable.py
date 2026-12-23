@@ -13,7 +13,7 @@ ZIP_PATH = DIST_DIR / "make_subtitle_portable.zip"
 
 PY_BASE = Path(getattr(sys, "base_prefix", r"C:\Program Files\Python310"))
 VENV_LIB = REPO_ROOT / ".venv" / "Lib" / "site-packages"
-# Not used by the work screen: the old Streamlit screen, and PyTorch left over in older environments
+# Not used by the app; may linger in virtual environments made for earlier versions
 SKIP_PACKAGES = ("torch", "functorch", "streamlit", "pandas", "pyarrow", "altair", "pydeck")
 
 

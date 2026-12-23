@@ -34,11 +34,10 @@ class _ModelOwnerThread:
     """
     Runs everything that touches a CTranslate2 model (create / infer / destroy) on ONE long-lived thread.
 
-    CTranslate2 ties GPU allocations to the thread that created the model. Streamlit runs every
-    script run on its own short-lived thread, so a model created in run #1 and released in run #2
-    (preset change, page refresh, CUDA recovery) or at interpreter shutdown crashed the whole
-    process with a native access violation / heap corruption (0xc0000005 / 0xc0000374) inside
-    ctranslate2.dll. Inferring on another thread than the creating one makes the process abort at
+    CTranslate2 ties GPU allocations to the thread that created the model. A model created on one
+    short-lived thread and released on another (preset change, CUDA recovery) or at interpreter
+    shutdown crashed the whole process with a native access violation / heap corruption
+    (0xc0000005 / 0xc0000374) inside ctranslate2.dll. Inferring on another thread than the creating one makes the process abort at
     exit (0xc0000409), so inference goes through run() / iterate() as well.
     """
 

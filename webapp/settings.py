@@ -25,7 +25,6 @@ class UserError(Exception):
     """Something the person can fix; the message is shown on the screen as is."""
 
 
-# Same file and key names as app.py, so a preset chosen there carries over.
 SETTINGS_FILE = TEMP_DIR / "ui_settings.json"
 
 HAS_GPU = WHISPER_DEVICE == "cuda"

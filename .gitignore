@@ -69,9 +69,8 @@ tests/
 *.ass
 
 # ==========================================
-# Streamlit & IDE Caches
+# IDE Caches
 # ==========================================
-.streamlit/secrets.toml
 .vscode/
 .idea/
 *.swp

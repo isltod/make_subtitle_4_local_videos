@@ -31,13 +31,11 @@ class SoftStopRequested(BaseException):
     resumes from that point.
 
     BaseException (like KeyboardInterrupt) so generic `except Exception` recovery code in the
-    transcriber/translator never swallows it. `cause` lets a UI keep the event that triggered the
-    stop (e.g. Streamlit's rerun request) and re-raise it once the cleanup is done.
+    transcriber/translator never swallows it.
     """
 
-    def __init__(self, cause: Optional[BaseException] = None):
+    def __init__(self):
         super().__init__("soft stop requested")
-        self.cause = cause
         self.partial_srt: Optional[Path] = None
         self.done_minutes: float = 0.0
         self.total_minutes: Optional[float] = None
