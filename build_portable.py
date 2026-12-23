@@ -13,6 +13,8 @@ ZIP_PATH = DIST_DIR / "make_subtitle_portable.zip"
 
 PY_BASE = Path(getattr(sys, "base_prefix", r"C:\Program Files\Python310"))
 VENV_LIB = REPO_ROOT / ".venv" / "Lib" / "site-packages"
+# Not used by the app; may linger in virtual environments made for earlier versions
+SKIP_PACKAGES = ("torch", "functorch", "streamlit", "pandas", "pyarrow", "altair", "pydeck")
 
 
 def log(msg: str):
@@ -60,7 +62,7 @@ echo [*] 프로그램을 종료하려면 이 콘솔 창을 닫으십시오.
 echo ===================================================================
 echo.
 
-"%APP_DIR%python\\python.exe" -m streamlit run "%APP_DIR%app.py" --server.headless=false --server.port=8501 --browser.gatherUsageStats=false
+"%APP_DIR%python\\python.exe" -m webapp
 
 if errorlevel 1 (
     echo.
@@ -78,7 +80,7 @@ set "APP_DIR=%~dp0"
 set "PATH=%APP_DIR%python;%APP_DIR%python\\Scripts;%PATH%"
 
 echo [디버그 모드 실행] 상세 로그가 콘솔에 표시됩니다.
-"%APP_DIR%python\\python.exe" -m streamlit run "%APP_DIR%app.py" --server.headless=false --server.port=8501
+"%APP_DIR%python\\python.exe" -X dev -m webapp
 pause
 """
 
@@ -101,9 +103,9 @@ def create_readme(portable_root: Path):
 -------------------------------------------------------------------
 1. 본 폴더 내의 [실행하기.bat] 파일을 더블 클릭합니다.
 2. 검은색 콘솔 창이 열리며 약 2~3초 후 기본 웹 브라우저에
-   자막 생성기 대시보드 화면이 자동으로 열립니다.
-   (주소: http://localhost:8501)
-3. 화면 왼쪽 사이드바에서 [Gemini API 키]를 입력하시면 즉시 준비 완료!
+   자막 작업 화면이 자동으로 열립니다.
+   (주소: http://localhost:8765)
+3. 화면 위쪽 [시작하기 전에]에서 Gemini API 키를 연결하시면 준비 완료!
    (Google AI Studio에서 무료로 1분 만에 발급받으실 수 있습니다)
 
 -------------------------------------------------------------------
@@ -122,14 +124,14 @@ def create_readme(portable_root: Path):
 - 실행하기_디버그.bat  : 오류 발생 시 콘솔 로그 확인용
 - python/              : 내장 파이썬 및 라이브러리
 - runtime/             : NVIDIA GPU 가속 파일 (최초 실행 시 자동 다운로드)
-- core/                : 프로그램 핵심 로직
+- core/, webapp/       : 프로그램 핵심 로직과 작업 화면
 - models/              : 음성인식 모델 저장 폴더 (최초 실행 시 자동 다운로드)
 
 -------------------------------------------------------------------
 [4] 문제 해결 (FAQ)
 -------------------------------------------------------------------
 Q. 브라우저가 자동으로 뜨지 않아요!
-A. 웹 브라우저(크롬, 엣지 등)를 열고 주소창에 http://localhost:8501 을 입력하세요.
+A. 웹 브라우저(크롬, 엣지 등)를 열고 주소창에 http://localhost:8765 를 입력하세요.
 
 Q. 종료하고 싶어요!
 A. 바탕에 열려 있는 검은색 콘솔(명령 프롬프트) 창을 닫으시면 완전히 종료됩니다.
@@ -163,6 +165,10 @@ def build_portable():
     if (PY_BASE / "DLLs").exists():
         copy_tree_filtered(PY_BASE / "DLLs", py_target / "DLLs")
 
+    # Tcl/Tk, for the file selection dialog
+    if (PY_BASE / "tcl").exists():
+        copy_tree_filtered(PY_BASE / "tcl", py_target / "tcl")
+
     # Standard Library
     lib_target = py_target / "Lib"
     lib_target.mkdir(parents=True, exist_ok=True)
@@ -177,10 +183,10 @@ def build_portable():
     # 3. Copy site-packages from .venv
     site_target = lib_target / "site-packages"
     site_target.mkdir(parents=True, exist_ok=True)
-    log(f"의존성 패키지(Whisper, Streamlit 등) 복사 중 ({VENV_LIB} -> {site_target})...")
+    log(f"의존성 패키지(Whisper, FastAPI 등) 복사 중 ({VENV_LIB} -> {site_target})...")
     for item in VENV_LIB.iterdir():
-        if item.name.lower().startswith(("torch", "functorch", "torchgen")) or item.name == "__pycache__":
-            continue  # not used by the app; may linger in older virtual environments
+        if item.name.lower().startswith(SKIP_PACKAGES) or item.name == "__pycache__":
+            continue
         if item.is_dir():
             copy_tree_filtered(item, site_target / item.name)
         else:
@@ -189,9 +195,10 @@ def build_portable():
     # 4. Copy Application Source Code
     log("프로그램 소스 코드 복사 중...")
     copy_tree_filtered(REPO_ROOT / "core", PORTABLE_DIR / "core")
+    copy_tree_filtered(REPO_ROOT / "webapp", PORTABLE_DIR / "webapp")
     if (REPO_ROOT / "tools").exists():
         copy_tree_filtered(REPO_ROOT / "tools", PORTABLE_DIR / "tools")
-    for f in ["app.py", "config.py", "requirements.txt", ".env.example"]:
+    for f in ["config.py", "requirements.txt", ".env.example"]:
         src_f = REPO_ROOT / f
         if src_f.exists():
             shutil.copy2(src_f, PORTABLE_DIR / f)

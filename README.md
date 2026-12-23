@@ -16,7 +16,7 @@
 - 자막이 없는 동영상: 음성 추출 → 음성 인식 → 번역·교정 → `.ko.srt` 저장
 - 자막이 있는 동영상: 기존 자막을 읽어 번역·교정
 - 폴더 일괄 처리(하위 폴더 포함 가능), 원본 언어 지정, 번역 지시 추가
-- 웹 화면(Streamlit)과 명령줄을 모두 지원
+- 브라우저에서 여는 작업 화면과 명령줄을 모두 지원
 
 ## 품질을 위해 손본 것
 
@@ -33,13 +33,14 @@
 
 - faster-whisper(음성 인식, 기본 `large-v3` 모델)
 - Google Gemini(번역·교정, 기본 `gemini-3.1-flash-lite`, 바꿀 수 있음)
-- Streamlit(웹 화면), PyAV(음성 읽기), pysubs2(자막 파일)
+- FastAPI(작업 화면), PyAV(음성 읽기), pysubs2(자막 파일)
 
 ## 폴더
 
 | 위치 | 내용 |
 |---|---|
-| `app.py`, `main.py` | 웹 화면과 명령줄 실행 |
+| `webapp/` | 작업 화면(이 PC에서만 열리는 서버와 웹 페이지) |
+| `main.py` | 명령줄 실행 |
 | `config.py` | 모델, 번역 지시, 하드웨어 설정 |
 | `core/` | 음성 추출, 음성 인식, 번역·교정, 자막 읽기·쓰기 |
 | `build_portable.py` | 실행에 필요한 것을 한 폴더로 묶는 스크립트 |
@@ -51,7 +52,7 @@
 pip install -r requirements.txt
 # .env.example 을 .env 로 복사하고 GEMINI_API_KEY 를 넣습니다
 
-streamlit run app.py                              # 웹 화면 (http://localhost:8501)
+python -m webapp                                  # 작업 화면 (http://localhost:8765)
 python main.py "D:\Videos\lecture.mp4"            # 파일 하나
 python main.py --folder "D:\Videos" --recursive   # 폴더 전체
 ```
@@ -59,7 +60,8 @@ python main.py --folder "D:\Videos" --recursive   # 폴더 전체
 - FFmpeg와 PyTorch는 따로 설치하지 않아도 됩니다.
 - 처음 실행할 때 음성 인식 모델(약 3.1GB)과, NVIDIA GPU가 있으면 GPU 가속 파일(약 0.4GB)을 공식 저장소(Hugging Face, PyPI)에서
   자동으로 내려받습니다. 중간에 끊겨도 다시 실행하면 이어서 받습니다. GPU가 없으면 CPU로 돌아갑니다.
-- Windows에서 `.venv` 가상환경에 설치했다면 `run_app.bat`을 더블클릭해 웹 화면을 열 수 있습니다.
+- Windows에서 `.venv` 가상환경에 설치했다면 `run_app.bat`을 더블클릭해 작업 화면을 열 수 있습니다.
+- 작업은 브라우저가 아니라 프로그램 쪽에서 돌기 때문에 브라우저를 닫아도 계속됩니다. 작업 화면은 이 컴퓨터에서만 열립니다.
 
 ## 한계와 다음 단계
 
