@@ -1,21 +1,18 @@
+import atexit
+import gc
 import os
+import queue
 import re
 import sys
+import threading
 import time
+from contextlib import closing
 from pathlib import Path
 from types import SimpleNamespace
 from typing import List, Optional, Callable
 
-# Add torch/lib to Windows DLL search path for CUDA GPU acceleration in ctranslate2
-torch_lib = Path(sys.prefix) / "Lib" / "site-packages" / "torch" / "lib"
-if torch_lib.exists():
-    try:
-        os.add_dll_directory(str(torch_lib))
-    except Exception:
-        pass
-    os.environ["PATH"] = str(torch_lib) + os.pathsep + os.environ.get("PATH", "")
-
-from faster_whisper import WhisperModel, decode_audio
+import numpy as np
+from faster_whisper import WhisperModel
 
 from config import (
     WHISPER_MODEL_SIZE,
@@ -26,8 +23,104 @@ from config import (
     WHISPER_VAD_FILTER,
     get_hardware_config,
 )
+from core.assets import AssetError, ensure_cublas, ensure_model
+from core.audio_extractor import audio_extractor
+from core.cuda_runtime import activate_cublas
 from core.subtitle_parser import SubtitleItem, SubtitleParser
 from core.text_cleanup import collapse_repetitions
+
+
+class _ModelOwnerThread:
+    """
+    Runs everything that touches a CTranslate2 model (create / infer / destroy) on ONE long-lived thread.
+
+    CTranslate2 ties GPU allocations to the thread that created the model. Streamlit runs every
+    script run on its own short-lived thread, so a model created in run #1 and released in run #2
+    (preset change, page refresh, CUDA recovery) or at interpreter shutdown crashed the whole
+    process with a native access violation / heap corruption (0xc0000005 / 0xc0000374) inside
+    ctranslate2.dll. Inferring on another thread than the creating one makes the process abort at
+    exit (0xc0000409), so inference goes through run() / iterate() as well.
+    """
+
+    def __init__(self):
+        self._jobs: "queue.Queue" = queue.Queue()
+        self._retired: list = []
+        self._thread = threading.Thread(target=self._loop, name="ct2-model-owner", daemon=True)
+        self._thread.start()
+        atexit.register(self.shutdown)
+
+    def _loop(self):
+        while True:
+            job = self._jobs.get()
+            if job is None:
+                return
+            fn, box = job
+            try:
+                box["result"] = fn()
+            except BaseException as e:  # forwarded to the caller
+                box["error"] = e
+            finally:
+                box["done"].set()
+                del job, fn, box
+
+    def run(self, fn):
+        """Runs fn() on the owner thread and returns its result (re-raising its exception)."""
+        if threading.current_thread() is self._thread or not self._thread.is_alive():
+            return fn()
+        box = {"done": threading.Event()}
+        self._jobs.put((fn, box))
+        box["done"].wait()
+        if "error" in box:
+            err = box.pop("error")
+            raise err
+        return box.get("result")
+
+    def iterate(self, generator):
+        """Yields generator's items to the calling thread while computing them on the owner thread."""
+        end = object()
+        try:
+            while True:
+                item = self.run(lambda: next(generator, end))
+                if item is end:
+                    return
+                yield item
+        finally:
+            self.run(generator.close)
+
+    def release_cached(self, owner_cls) -> None:
+        """Detaches owner_cls's cached model and frees it on the owner thread only."""
+        if owner_cls._model_instance is not None:
+            self._retired.append(owner_cls._model_instance)
+        owner_cls._model_instance = None
+        owner_cls._model_key = None
+        self.run(self._drain)
+
+    def _drain(self):
+        # Only drop a model when the retired list holds its last reference, so its destructor is
+        # guaranteed to run here. Models still referenced elsewhere (e.g. a lingering traceback
+        # of an interrupted run) stay parked and are retried on the next drain.
+        keep = []
+        while self._retired:
+            m = self._retired.pop()
+            if sys.getrefcount(m) > 2:  # local `m` + getrefcount argument
+                keep.append(m)
+            del m
+        self._retired.extend(keep)
+        gc.collect()
+
+    def shutdown(self):
+        """Frees the model, then ends the thread so its CUDA state is gone before the process exits."""
+        if not self._thread.is_alive():
+            return
+        try:
+            self.release_cached(WhisperTranscriber)
+        except Exception:
+            pass
+        self._jobs.put(None)
+        self._thread.join(timeout=15)
+
+
+_MODEL_OWNER = _ModelOwnerThread()
 
 
 class WhisperTranscriber:
@@ -98,31 +191,30 @@ class WhisperTranscriber:
     @classmethod
     def _invalidate_model_cache(cls):
         """Releases cached WhisperModel instance so a fresh CUDA or CPU context can be created."""
-        cls._model_instance = None
-        cls._model_key = None
+        _MODEL_OWNER.release_cached(cls)
 
     @classmethod
     def _is_cuda_runtime_error(cls, err: Exception) -> bool:
         msg = str(err).lower()
         return any(marker in msg for marker in cls._CUDA_ERROR_MARKERS)
 
+    def prepare(self, progress: Optional[Callable[[str, float], None]] = None) -> str:
+        """
+        Makes sure the model (and cuBLAS for GPU runs) is on disk, downloading what is missing.
+        Falls back to CPU when the GPU files cannot be obtained. Returns the model path.
+        """
+        if self.device == "cuda":
+            try:
+                ensure_cublas(progress)
+            except (AssetError, OSError) as e:
+                print(f"⚠️ {e} CPU 모드(int8)로 진행합니다.")
+            if not activate_cublas():
+                self.device, self.device_index, self.compute_type = "cpu", 0, "int8"
+        return ensure_model(self.model_size, progress)
+
     def _get_model(self) -> WhisperModel:
         """Loads and caches the WhisperModel (with automatic CPU fallback if GPU fails)."""
-        local_model_dir = Path(__file__).resolve().parent.parent / "models" / f"faster-whisper-{self.model_size}"
-
-        if local_model_dir.exists() and (local_model_dir / "model.bin").exists():
-            model_target = str(local_model_dir)
-        else:
-            try:
-                from huggingface_hub import snapshot_download
-                repo_id = f"Systran/faster-whisper-{self.model_size}"
-                print(f"📦 Downloading/Verifying Whisper model [{repo_id}] into local folder...")
-                model_target = snapshot_download(
-                    repo_id=repo_id,
-                    local_dir=str(local_model_dir),
-                )
-            except Exception:
-                model_target = self.model_size
+        model_target = self.prepare()
 
         desired_key = (model_target, self.device, self.device_index, self.compute_type)
         if WhisperTranscriber._model_instance is None or WhisperTranscriber._model_key != desired_key:
@@ -133,7 +225,9 @@ class WhisperTranscriber:
                 kwargs = {"device": self.device, "compute_type": self.compute_type}
                 if self.device == "cuda":
                     kwargs["device_index"] = self.device_index
-                WhisperTranscriber._model_instance = WhisperModel(model_target, **kwargs)
+                WhisperTranscriber._model_instance = _MODEL_OWNER.run(
+                    lambda: WhisperModel(model_target, **kwargs)
+                )
                 WhisperTranscriber._model_key = desired_key
                 print(f"✅ Whisper model loaded in {time.time() - t0:.2f}s")
             except Exception as e:
@@ -142,10 +236,8 @@ class WhisperTranscriber:
                     self.device = "cpu"
                     self.device_index = 0
                     self.compute_type = "int8"
-                    WhisperTranscriber._model_instance = WhisperModel(
-                        model_target,
-                        device="cpu",
-                        compute_type="int8",
+                    WhisperTranscriber._model_instance = _MODEL_OWNER.run(
+                        lambda: WhisperModel(model_target, device="cpu", compute_type="int8")
                     )
                     WhisperTranscriber._model_key = (model_target, "cpu", 0, "int8")
                     print(f"✅ Whisper CPU 모드로 로드 완료 ({time.time() - t0:.2f}s)")
@@ -235,10 +327,12 @@ class WhisperTranscriber:
             # cannot misclassify the language (e.g. English opening theme misdetected as Russian).
             for lang_vad in (True, False):
                 try:
-                    detected_code, lang_prob_det, _ = model.detect_language(
-                        audio,
-                        vad_filter=lang_vad,
-                        language_detection_segments=3,
+                    detected_code, lang_prob_det, _ = _MODEL_OWNER.run(
+                        lambda: model.detect_language(
+                            audio,
+                            vad_filter=lang_vad,
+                            language_detection_segments=3,
+                        )
                     )
                     if detected_code and (lang_prob_det >= 0.45 or not lang_vad):
                         target_language = detected_code
@@ -256,17 +350,19 @@ class WhisperTranscriber:
         vad_params = dict(threshold=0.35, min_silence_duration_ms=350, speech_pad_ms=250) if actual_vad else None
         temp_fallback = (0.0, 0.2, 0.4) if self.beam_size <= 3 else (0.0, 0.2, 0.4, 0.6, 0.8, 1.0)
 
-        segments, info = model.transcribe(
-            audio,
-            language=target_language,
-            beam_size=self.beam_size,
-            temperature=temp_fallback,
-            condition_on_previous_text=False,
-            initial_prompt=initial_prompt,
-            vad_filter=actual_vad,
-            vad_parameters=vad_params,
-            word_timestamps=True,
-            hallucination_silence_threshold=2.0,
+        segments, info = _MODEL_OWNER.run(
+            lambda: model.transcribe(
+                audio,
+                language=target_language,
+                beam_size=self.beam_size,
+                temperature=temp_fallback,
+                condition_on_previous_text=False,
+                initial_prompt=initial_prompt,
+                vad_filter=actual_vad,
+                vad_parameters=vad_params,
+                word_timestamps=True,
+                hallucination_silence_threshold=2.0,
+            )
         )
 
         detected_lang = info.language
@@ -286,31 +382,32 @@ class WhisperTranscriber:
         last_reported_time = time.time()
         prev_norm = ""
         repeat_count = 0
-        for idx, seg in enumerate(segments, start=1):
-            txt_raw = (getattr(seg, "text", "") or "").strip()
-            norm_probe = re.sub(r"[\s.,!?…\"'~:;()\[\]-]+", " ", txt_raw.lower()).strip()
-            cur_repeat = (repeat_count + 1) if (norm_probe and norm_probe == prev_norm) else 0
-            should_drop, norm = self._is_hallucinated_segment(seg, cur_repeat)
-            if norm:
-                repeat_count = cur_repeat if norm == prev_norm else 0
-                prev_norm = norm
-            if not should_drop:
-                sink(self.seg_to_dict(seg, offset_sec), detected_lang)
-            if progress_callback and (time.time() - last_reported_time > 0.5 or idx == 1):
-                last_reported_time = time.time()
-                abs_end = seg.end + offset_sec
-                progress_callback(
-                    idx,
-                    abs_end,
-                    duration,
-                    f"음성 인식(STT) 진행 중 ({self.device.upper()}): {abs_end/60:.1f}분 / {duration/60:.1f}분 ({idx}개 청크 처리됨)"
-                )
+        with closing(_MODEL_OWNER.iterate(segments)) as stream:
+            for idx, seg in enumerate(stream, start=1):
+                txt_raw = (getattr(seg, "text", "") or "").strip()
+                norm_probe = re.sub(r"[\s.,!?…\"'~:;()\[\]-]+", " ", txt_raw.lower()).strip()
+                cur_repeat = (repeat_count + 1) if (norm_probe and norm_probe == prev_norm) else 0
+                should_drop, norm = self._is_hallucinated_segment(seg, cur_repeat)
+                if norm:
+                    repeat_count = cur_repeat if norm == prev_norm else 0
+                    prev_norm = norm
+                if not should_drop:
+                    sink(self.seg_to_dict(seg, offset_sec), detected_lang)
+                if progress_callback and (time.time() - last_reported_time > 0.5 or idx == 1):
+                    last_reported_time = time.time()
+                    abs_end = seg.end + offset_sec
+                    progress_callback(
+                        idx,
+                        abs_end,
+                        duration,
+                        f"음성 인식(STT) 진행 중 ({self.device.upper()}): {abs_end/60:.1f}분 / {duration/60:.1f}분 ({idx}개 청크 처리됨)"
+                    )
 
         return detected_lang
 
     def transcribe_segments(
         self,
-        audio_path: str | Path,
+        audio: str | Path | np.ndarray,
         language: Optional[str] = None,
         vad_filter: Optional[bool] = None,
         progress_callback: Optional[Callable[[int, float, float, str], None]] = None,
@@ -318,15 +415,14 @@ class WhisperTranscriber:
         on_segment: Optional[Callable[[dict, str], None]] = None,
     ) -> tuple[list[dict], Optional[str]]:
         """
-        Transcribes audio from start_offset (seconds) to the end, streaming each kept segment
+        Transcribes audio (a media file or 16 kHz mono samples) from start_offset (seconds) to the end, streaming each kept segment
         (as a dict with absolute times) to on_segment. Returns (segments, language).
 
         Automatically recovers from stale CUDA contexts (e.g. after Windows Sleep/Resume)
         or incompatible GPU kernels by reloading CUDA or falling back to CPU (int8),
         resuming right after the last finished segment instead of starting over.
         """
-        audio_file = str(Path(audio_path).resolve())
-        audio_array = decode_audio(audio_file, sampling_rate=16000)
+        audio_array = audio if isinstance(audio, np.ndarray) else audio_extractor.load_audio(audio)
         actual_vad = self.vad_filter if vad_filter is None else vad_filter
 
         collected: list[dict] = []
@@ -342,38 +438,44 @@ class WhisperTranscriber:
             return collected[-1]["end"] if collected else start_offset
 
         had_cached_model = WhisperTranscriber._model_instance is not None
-        model = self._get_model()
 
+        # Note: the model is fetched inside the call (no long-lived local) and the recovery runs
+        # outside the except block, so no frame/traceback keeps the broken model alive while it is
+        # released on the owner thread.
+        cuda_error = None
         try:
             self._run_transcribe_once(
-                model, audio_array, state["lang"], actual_vad, progress_callback, sink, start_offset
+                self._get_model(), audio_array, state["lang"], actual_vad, progress_callback, sink, start_offset
             )
         except Exception as e:
             if self.device == "cpu" or not self._is_cuda_runtime_error(e):
                 raise
+            cuda_error = str(e)
 
-            print(f"⚠️ GPU 추론 중 CUDA 오류 발생 ({e}). 하드웨어 상태를 재점검하고 자동 복구를 시도합니다...")
+        if cuda_error is not None:
+            print(f"⚠️ GPU 추론 중 CUDA 오류 발생 ({cuda_error}). 하드웨어 상태를 재점검하고 자동 복구를 시도합니다...")
             WhisperTranscriber._invalidate_model_cache()
 
             recovered = False
             # If failure happened on a previously cached model (e.g., pre-sleep CUDA context),
             # re-detect hardware once to see if a healthy GPU is still available and reload.
             if had_cached_model:
-                new_dev, new_comp, _, new_idx = get_hardware_config()
+                # Keep the chosen compute type: switching a low-heat run to float16 right after a GPU
+                # error would load the GPU harder at the worst moment.
+                new_dev, _, _, new_idx = get_hardware_config()
                 if new_dev == "cuda":
                     self.device = new_dev
-                    self.compute_type = new_comp
                     self.device_index = new_idx
                     try:
                         if progress_callback:
                             progress_callback(0, resume_point(), 1.0, "🔄 절전 모드 복귀 감지: GPU 컨텍스트 재연결 시도 중...")
-                        model = self._get_model()
                         self._run_transcribe_once(
-                            model, audio_array, state["lang"], actual_vad, progress_callback, sink, resume_point()
+                            self._get_model(), audio_array, state["lang"], actual_vad, progress_callback, sink, resume_point()
                         )
                         recovered = True
                     except Exception as retry_err:
                         print(f"⚠️ GPU 재연결 실패 ({retry_err}). CPU 모드로 안전 전환합니다...")
+                    if not recovered:
                         WhisperTranscriber._invalidate_model_cache()
 
             if not recovered:
@@ -382,9 +484,8 @@ class WhisperTranscriber:
                 self.device = "cpu"
                 self.device_index = 0
                 self.compute_type = "int8"
-                model = self._get_model()
                 self._run_transcribe_once(
-                    model, audio_array, state["lang"], actual_vad, progress_callback, sink, resume_point()
+                    self._get_model(), audio_array, state["lang"], actual_vad, progress_callback, sink, resume_point()
                 )
 
         return collected, state["lang"]

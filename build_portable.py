@@ -19,16 +19,6 @@ def log(msg: str):
     print(f"[*] {msg}", flush=True)
 
 
-def find_ffmpeg() -> tuple[Path, Path]:
-    """Finds ffmpeg.exe and ffprobe.exe on system."""
-    import shutil as sh
-    ffmpeg_cmd = sh.which("ffmpeg")
-    ffprobe_cmd = sh.which("ffprobe")
-    if not ffmpeg_cmd or not ffprobe_cmd:
-        raise FileNotFoundError("ffmpeg.exe 또는 ffprobe.exe를 시스템에서 찾을 수 없습니다.")
-    return Path(ffmpeg_cmd).resolve(), Path(ffprobe_cmd).resolve()
-
-
 def copy_tree_filtered(src: Path, dst: Path, ignore_names=(".pyc", "__pycache__", ".git")):
     """Fast directory copy ignoring caches and pyc files."""
     dst.mkdir(parents=True, exist_ok=True)
@@ -56,7 +46,7 @@ title 로컬 동영상 AI 자막 생성기 실행 중...
 cd /d "%~dp0"
 
 set "APP_DIR=%~dp0"
-set "PATH=%APP_DIR%bin;%APP_DIR%python;%APP_DIR%python\\Scripts;%PATH%"
+set "PATH=%APP_DIR%python;%APP_DIR%python\\Scripts;%PATH%"
 
 echo ===================================================================
 echo   🎬 로컬 동영상 AI 자막 생성기 (Portable Edition)
@@ -85,7 +75,7 @@ title [디버그 모드] 로컬 동영상 AI 자막 생성기
 cd /d "%~dp0"
 
 set "APP_DIR=%~dp0"
-set "PATH=%APP_DIR%bin;%APP_DIR%python;%APP_DIR%python\\Scripts;%PATH%"
+set "PATH=%APP_DIR%python;%APP_DIR%python\\Scripts;%PATH%"
 
 echo [디버그 모드 실행] 상세 로그가 콘솔에 표시됩니다.
 "%APP_DIR%python\\python.exe" -m streamlit run "%APP_DIR%app.py" --server.headless=false --server.port=8501
@@ -130,8 +120,8 @@ def create_readme(portable_root: Path):
 -------------------------------------------------------------------
 - 실행하기.bat         : 일반 사용자용 원클릭 실행 아이콘
 - 실행하기_디버그.bat  : 오류 발생 시 콘솔 로그 확인용
-- python/              : 내장 파이썬 및 PyTorch(CUDA) 라이브러리
-- bin/                 : 고속 오디오 추출용 FFmpeg 내장 바이너리
+- python/              : 내장 파이썬 및 라이브러리
+- runtime/             : NVIDIA GPU 가속 파일 (최초 실행 시 자동 다운로드)
 - core/                : 프로그램 핵심 로직
 - models/              : 음성인식 모델 저장 폴더 (최초 실행 시 자동 다운로드)
 
@@ -186,18 +176,17 @@ def build_portable():
 
     # 3. Copy site-packages from .venv
     site_target = lib_target / "site-packages"
-    log(f"의존성 패키지(PyTorch CUDA, Whisper, Streamlit 등) 복사 중 ({VENV_LIB} -> {site_target})...")
-    copy_tree_filtered(VENV_LIB, site_target)
+    site_target.mkdir(parents=True, exist_ok=True)
+    log(f"의존성 패키지(Whisper, Streamlit 등) 복사 중 ({VENV_LIB} -> {site_target})...")
+    for item in VENV_LIB.iterdir():
+        if item.name.lower().startswith(("torch", "functorch", "torchgen")) or item.name == "__pycache__":
+            continue  # not used by the app; may linger in older virtual environments
+        if item.is_dir():
+            copy_tree_filtered(item, site_target / item.name)
+        else:
+            shutil.copy2(item, site_target / item.name)
 
-    # 4. Copy ffmpeg and ffprobe
-    bin_target = PORTABLE_DIR / "bin"
-    log(f"FFmpeg 바이너리 복사 중 -> {bin_target}...")
-    ffmpeg_exe, ffprobe_exe = find_ffmpeg()
-    bin_target.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(ffmpeg_exe, bin_target / "ffmpeg.exe")
-    shutil.copy2(ffprobe_exe, bin_target / "ffprobe.exe")
-
-    # 5. Copy Application Source Code
+    # 4. Copy Application Source Code
     log("프로그램 소스 코드 복사 중...")
     copy_tree_filtered(REPO_ROOT / "core", PORTABLE_DIR / "core")
     if (REPO_ROOT / "tools").exists():
@@ -210,7 +199,7 @@ def build_portable():
     # Models directory placeholder
     (PORTABLE_DIR / "models").mkdir(exist_ok=True)
 
-    # 6. Create Batch scripts and README
+    # 5. Create Batch scripts and README
     create_batch_files(PORTABLE_DIR)
     create_readme(PORTABLE_DIR)
 
@@ -219,7 +208,7 @@ def build_portable():
     uncompressed_gb = uncompressed_bytes / (1024**3)
     log(f"✅ 포터블 폴더 구성 완료: {PORTABLE_DIR} (총 {uncompressed_gb:.2f} GB)")
 
-    # 7. Compress into standard ZIP
+    # 6. Compress into standard ZIP
     log(f"포터블 패키지 ZIP 압축 생성 시작 -> {ZIP_PATH} (Deflate 압축)...")
     if ZIP_PATH.exists():
         ZIP_PATH.unlink()

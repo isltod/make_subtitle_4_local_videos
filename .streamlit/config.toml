@@ -4,3 +4,9 @@ gatherUsageStats = false
 [server]
 headless = false
 port = 8501
+
+[runner]
+# Clicks during a running job must reach the job as a rerun request (handled at its next UI
+# update) instead of stopping it and starting a second, concurrent script run. This is what makes
+# the "⏸️ 여기까지 정리하고 멈추기" soft stop work; the Stop button in the top-right still stops at once.
+fastReruns = false

@@ -387,7 +387,3 @@ class GeminiSubtitleCleaner:
                     result[current_idx] = line
 
         return result
-
-
-# Quick singleton instance
-cleaner_translator = GeminiSubtitleCleaner()

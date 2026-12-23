@@ -33,7 +33,7 @@
 
 - faster-whisper(음성 인식, 기본 `large-v3` 모델)
 - Google Gemini(번역·교정, 기본 `gemini-3.1-flash-lite`, 바꿀 수 있음)
-- Streamlit(웹 화면), FFmpeg(음성 추출), pysubs2(자막 파일)
+- Streamlit(웹 화면), PyAV(음성 읽기), pysubs2(자막 파일)
 
 ## 폴더
 
@@ -56,14 +56,15 @@ python main.py "D:\Videos\lecture.mp4"            # 파일 하나
 python main.py --folder "D:\Videos" --recursive   # 폴더 전체
 ```
 
-- FFmpeg가 필요합니다(`bin/ffmpeg.exe` 또는 시스템에 설치된 것).
-- NVIDIA GPU로 빠르게 돌리려면 CUDA용 PyTorch를 따로 설치합니다. 없으면 CPU로 돌아갑니다.
+- FFmpeg와 PyTorch는 따로 설치하지 않아도 됩니다.
+- 처음 실행할 때 음성 인식 모델(약 3.1GB)과, NVIDIA GPU가 있으면 GPU 가속 파일(약 0.4GB)을 공식 저장소(Hugging Face, PyPI)에서
+  자동으로 내려받습니다. 중간에 끊겨도 다시 실행하면 이어서 받습니다. GPU가 없으면 CPU로 돌아갑니다.
 - Windows에서 `.venv` 가상환경에 설치했다면 `run_app.bat`을 더블클릭해 웹 화면을 열 수 있습니다.
 
 ## 한계와 다음 단계
 
 - 지인에게 건네려고 실행에 필요한 것을 한 폴더로 묶었더니 압축해도 약 2.9GB여서 설치부터 막혔습니다.
   대부분은 PyTorch, CUDA 라이브러리, 음성 인식 모델입니다.
-- 그래서 무거운 구성 요소는 직접 배포하지 않고, 작은 설치 도우미가 사용자 컴퓨터에서 공식 저장소(PyPI, Hugging Face)로부터
-  직접 받게 하는 구조를 설계했습니다. 영상은 서버로 보내지 않고 사용자 컴퓨터에서 처리합니다. 구현은 다음 단계입니다.
+- 그래서 PyTorch와 FFmpeg를 걷어내고, 모델과 GPU 가속 파일은 사용자 컴퓨터가 공식 저장소(PyPI, Hugging Face)에서 직접
+  받게 바꿨습니다. 영상은 서버로 보내지 않고 사용자 컴퓨터에서 처리합니다. 다음 단계는 작은 설치 도우미입니다.
 - 번역할 대사 텍스트는 Google Gemini로 전송됩니다. 영상과 음성은 전송하지 않습니다.

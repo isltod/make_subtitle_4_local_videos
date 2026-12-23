@@ -1,90 +1,92 @@
-import subprocess
-import shutil
+import time
 from pathlib import Path
-from typing import Optional, Callable
-from config import TEMP_DIR, SUPPORTED_AUDIO_EXTS
+from typing import Callable, Iterator, Optional
+
+import av
+import numpy as np
+
+SAMPLE_RATE = 16000
 
 
 class AudioExtractor:
-    """Extracts clean audio tracks from video files using FFmpeg."""
+    """
+    Decodes the audio track of a video/audio file straight into memory, ready for Whisper.
 
-    def __init__(self, ffmpeg_bin: Optional[str] = None):
-        if ffmpeg_bin:
-            self.ffmpeg_bin = ffmpeg_bin
-        else:
-            # Check local portable bin/ffmpeg.exe first, then fallback to system "ffmpeg"
-            local_bin = Path(__file__).resolve().parent.parent / "bin" / "ffmpeg.exe"
-            if local_bin.exists():
-                self.ffmpeg_bin = str(local_bin)
-            else:
-                self.ffmpeg_bin = "ffmpeg"
+    Uses PyAV (FFmpeg libraries bundled with faster-whisper's own dependency), so no separate
+    ffmpeg.exe and no temporary .wav file are needed.
+    """
 
-    def extract_audio(
+    def load_audio(
         self,
         media_path: str | Path,
-        output_wav_path: Optional[str | Path] = None,
-        sample_rate: int = 16000,
-        progress_callback: Optional[Callable[[str], None]] = None,
-    ) -> Path:
+        progress_callback: Optional[Callable[[float, float], None]] = None,
+    ) -> np.ndarray:
         """
-        Extracts audio from a video/audio file into a 16kHz mono WAV format (ideal for Whisper STT).
+        Returns the best audio track as 16 kHz mono float32 samples in [-1, 1].
 
         Args:
             media_path: Path to the input video or audio file.
-            output_wav_path: Destination path for the extracted .wav file.
-            sample_rate: Audio sample rate in Hz (default: 16000 for Whisper).
-            progress_callback: Optional callback for status messages.
-
-        Returns:
-            Path object pointing to the output .wav file.
+            progress_callback: Optional callback(decoded_seconds, total_seconds).
         """
         input_path = Path(media_path).resolve()
         if not input_path.exists():
             raise FileNotFoundError(f"Input media file not found: {input_path}")
 
-        # If the input is already a 16kHz mono WAV, we can check or just re-export cleanly
-        if output_wav_path is None:
-            output_wav_path = TEMP_DIR / f"{input_path.stem}_temp_audio.wav"
-        else:
-            output_wav_path = Path(output_wav_path).resolve()
-
-        output_wav_path.parent.mkdir(parents=True, exist_ok=True)
-
-        if progress_callback:
-            progress_callback(f"오디오 추출 시작: {input_path.name}")
-
-        # FFmpeg command: extract audio to 16kHz, mono, 16-bit PCM WAV
-        cmd = [
-            self.ffmpeg_bin,
-            "-y",  # Overwrite output file if exists
-            "-i", str(input_path),
-            "-vn",  # Disable video
-            "-acodec", "pcm_s16le",  # Uncompressed 16-bit PCM
-            "-ar", str(sample_rate),  # Sample rate (16kHz)
-            "-ac", "1",  # Mono channel
-            "-threads", "4",
-            str(output_wav_path),
-        ]
-
+        pcm = bytearray()
         try:
-            result = subprocess.run(
-                cmd,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                check=True,
-                encoding="utf-8",
-                errors="replace",
-            )
-        except subprocess.CalledProcessError as e:
-            raise RuntimeError(
-                f"FFmpeg audio extraction failed for {input_path.name}:\n{e.stderr}"
-            ) from e
+            with av.open(str(input_path), mode="r", metadata_errors="ignore") as container:
+                stream = container.streams.best("audio")  # same choice ffmpeg.exe makes
+                if stream is None:
+                    raise RuntimeError(f"음성 트랙이 없는 파일입니다: {input_path.name}")
+                total_sec = (container.duration or 0) / av.time_base
+                last_report = time.time()
+                for block in self._resampled_blocks(container, stream):
+                    pcm += block
+                    if progress_callback and time.time() - last_report >= 1.0:
+                        last_report = time.time()
+                        progress_callback(len(pcm) / 2 / SAMPLE_RATE, total_sec)
+        except av.FFmpegError as e:
+            raise RuntimeError(f"오디오를 읽을 수 없습니다: {input_path.name} ({e})") from e
 
-        if progress_callback:
-            progress_callback(f"오디오 추출 완료: {output_wav_path.name}")
+        if not pcm:
+            raise RuntimeError(f"오디오를 읽을 수 없습니다: {input_path.name} (디코딩된 소리가 없음)")
 
-        return output_wav_path
+        audio = np.frombuffer(pcm, dtype=np.int16).astype(np.float32)
+        audio /= 32768.0
+        return audio
+
+    @staticmethod
+    def _resampled_blocks(container, stream) -> Iterator[bytes]:
+        """Yields 16 kHz mono s16 PCM. Damaged packets are skipped, as ffmpeg.exe does."""
+        fifo = resampler = source_format = None
+
+        def drain(final: bool) -> Iterator[bytes]:
+            if fifo is None:
+                return
+            frame = fifo.read()
+            frames = resampler.resample(frame) if frame is not None else []
+            if final:
+                frames += resampler.resample(None)
+            for out in frames:
+                yield out.to_ndarray().tobytes()
+
+        for packet in container.demux(stream):
+            try:
+                frames = packet.decode()
+            except av.InvalidDataError:
+                continue
+            for frame in frames:
+                fmt = (frame.format.name, frame.layout.name, frame.sample_rate)
+                if fmt != source_format:  # first frame, or the track changes format midway
+                    yield from drain(final=True)
+                    source_format = fmt
+                    fifo = av.AudioFifo()
+                    resampler = av.AudioResampler(format="s16", layout="mono", rate=SAMPLE_RATE)
+                frame.pts = None  # the fifo joins frames back to back
+                fifo.write(frame)
+                if fifo.samples >= 500_000:  # resampling in large blocks is much faster
+                    yield from drain(final=False)
+        yield from drain(final=True)
 
 
 # Quick singleton instance
